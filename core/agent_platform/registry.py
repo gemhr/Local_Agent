@@ -269,7 +269,7 @@ def compile_agent_catalog(
             if (definition.agent_version != task.agent_version
                     or task.input_type not in definition.accepted_input_types
                     or not task.capabilities.issubset(definition.capabilities)
-                    or (task.runtime_kind == "OPENCODE" and task.agent_id != "core_router")):
+                    or (task.runtime_kind in {"OPENCODE", "DSH"} and task.agent_id != "core_router")):
                 raise AgentRegistrationCompileError("串行 Workflow Agent 与注册约束不匹配")
     return CompiledAgentCatalog(
         agent_registry=registry,

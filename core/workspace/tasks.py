@@ -1,6 +1,7 @@
 """工作台任务接纳，复用现有 Run producer 与 WorkflowService。"""
 
-from uuid import uuid4
+from functools import partial
+from uuid import UUID, uuid4
 
 from sqlalchemy import select
 
@@ -12,6 +13,7 @@ from core.persistence.repositories.runtime import lock_run_scope
 from core.runtime.execution_aggregate import canonical_payload_digest
 from core.runtime.memory_scope import MemoryAccessContext
 from core.workspace.configuration import WorkspaceConfiguration, _check_revision
+from core.workspace.runtime_bindings import WorkspaceRuntimeBindings
 from core.workspace.service import WorkspaceError, WorkspaceService
 
 
@@ -23,6 +25,7 @@ class WorkspaceTasks:
         self.authorization = authorization
         self.supervisor = supervisor
         self.admission_gate = admission_gate
+        self.runtime_bindings = WorkspaceRuntimeBindings(database, application)
 
     @staticmethod
     def _run_view(row):
@@ -33,8 +36,24 @@ class WorkspaceTasks:
 
     @staticmethod
     async def _admitted(session, row) -> bool:
-        if row.configuration["runtime_kind"] == "OPENCODE":
-            return await session.get(ExternalRunRow, row.run_id) is not None
+        configuration = row.configuration
+        kind = configuration["runtime_kind"]
+        if kind in {"OPENCODE", "DSH"}:
+            instance_id = configuration.get("runtime_target_id", configuration["runtime_instance_id"])
+            external = await session.get(ExternalRunRow, row.run_id)
+            return (
+                external is not None and instance_id is not None
+                and external.runtime_kind == kind and external.instance_id == instance_id
+                and external.tenant_id == row.tenant_id and external.user_id == str(row.owner_user_id)
+                and external.session_id == row.run_id
+                and external.agent_id == configuration["agent_id"]
+                and external.agent_version == configuration["agent_version"]
+                and ("runtime_execution_digest" not in configuration
+                     or external.target_digest == configuration["runtime_execution_digest"])
+                and (kind != "DSH" or "runtime_target_id" in configuration)
+            )
+        if kind != "NATIVE" or configuration["runtime_instance_id"] is not None:
+            return False
         control = await session.get(RunControlRow, row.run_id)
         if control is None or control.fencing_token == 0:
             return False
@@ -101,9 +120,16 @@ class WorkspaceTasks:
             await self.authorization.authorize(principal, "RUN", request.run_id, AuthorizationAction.PROCESS)
             if not self.admission_gate.accepts_new_runs:
                 raise WorkspaceError("RUNTIME_SHUTTING_DOWN", 503, "Runtime is shutting down.")
+            options = {}
+            if "runtime_target_id" in configuration:
+                options["before_dispatch"] = partial(
+                    self.runtime_bindings.require_dispatch, principal=principal, space_id=space_id,
+                    snapshot=configuration,
+                )
+                options["workspace_volume_generation"] = configuration["runtime_environment"].get("volume_generation")
             stream = self.application.stream(
                 request, memory_access_context=access, retrieval_cache_authz_domain=principal.authz_domain_id,
-                require_new_run=payload.runtime_kind == "NATIVE",
+                require_new_run=payload.runtime_kind == "NATIVE", **options,
             )
             event = await anext(stream, None)
             async with self.database.session() as session:
@@ -123,7 +149,20 @@ class WorkspaceTasks:
                 await stream.aclose()
 
     async def _resolve_agent(self, session, principal, space_id, payload):
-        snapshot = {"runtime_kind": payload.runtime_kind, "runtime_instance_id": payload.runtime_instance_id}
+        target_id = payload.runtime_instance_id
+        kind = self.application.runtime_kind(target_id)
+        binding = adapter = None
+        if kind is None and target_id is not None:
+            try:
+                binding_id = UUID(target_id)
+            except ValueError:
+                pass
+            else:
+                binding, adapter = await self.runtime_bindings.resolve(session, principal, space_id, binding_id)
+                kind, target_id = adapter.kind, binding.target_id
+        if kind != payload.runtime_kind or (kind == "DSH" and binding is None):
+            raise AgentApplicationError("RUNTIME_INSTANCE_UNAVAILABLE", "Runtime 实例不可用于此工作台任务")
+        snapshot = {"runtime_kind": kind, "runtime_instance_id": payload.runtime_instance_id}
         if payload.config_id is not None:
             config = await WorkspaceConfiguration.agent_in_space(session, principal, space_id, payload.config_id)
             _check_revision(config.revision, payload.expected_revision)
@@ -136,14 +175,23 @@ class WorkspaceTasks:
         else:
             agent = self.application.workspace_text_agent(payload.agent_id, payload.agent_version)
             text = payload.input
-        if payload.runtime_instance_id is not None:
+        if binding is not None:
+            snapshot.update(
+                runtime_target_id=target_id, runtime_revision=binding.target_revision,
+                runtime_target_digest=adapter.workflow_target_digest, runtime_execution_digest=adapter.target_digest,
+                runtime_environment={key: binding.environment[key] for key in ("version", "volume_generation")
+                                     if key in binding.environment},
+                runtime_capabilities=sorted(getattr(adapter, "capabilities", ("text_execution",))),
+                runtime_purpose="AGENT_TEXT",
+            )
+        elif target_id is not None:
             snapshot["runtime_target_digest"] = self.application.require_workspace_instance(
-                payload.runtime_instance_id, principal, "AGENT_TEXT",
+                payload.runtime_instance_id, principal, "AGENT_TEXT", space_id=space_id,
             )
         snapshot.update(agent_id=agent.agent_id, agent_version=agent.agent_version, input_digest=canonical_payload_digest(text))
         run_id = str(uuid4())
         return ExecutionRequest(
             agent.agent_id, text, run_id=run_id, session_id=run_id,
-            expected_agent_version=agent.agent_version, runtime_instance_id=payload.runtime_instance_id,
+            expected_agent_version=agent.agent_version, runtime_instance_id=target_id,
             timeout_seconds=payload.timeout_seconds,
         ), snapshot

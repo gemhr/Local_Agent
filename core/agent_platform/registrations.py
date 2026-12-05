@@ -29,6 +29,11 @@ _CI_ARTIFACT_REVIEW = replace(
     _CI_ARTIFACT_HANDOFF, workflow_id="ci_artifact_review", approval_phase=AFTER_STEP_OUTPUT,
     tasks=(replace(_CI_ARTIFACT_HANDOFF.tasks[0], requires_approval=True), _CI_ARTIFACT_HANDOFF.tasks[1]),
 )
+_DSH_CI_ARTIFACT_REVIEW = replace(
+    _CI_ARTIFACT_REVIEW, workflow_id="dsh_ci_artifact_review",
+    tasks=(replace(_CI_ARTIFACT_REVIEW.tasks[0], runtime_kind="DSH", runtime_instance_id="dsh-binding"),
+           _CI_ARTIFACT_REVIEW.tasks[1]),
+)
 _CI_REPAIR_REVIEW = WorkflowDefinition(
     "ci_repair_review", "1", execution_mode="SERIAL", result_binding=CI_REPAIR_BINDING, approval_phase=AFTER_STEP_OUTPUT,
     tasks=(
@@ -53,7 +58,7 @@ BUSINESS_REGISTRATION_BUNDLE = AgentRegistrationBundle(
             WorkflowTask("native", "core_router", "请仅回复 Native 检查完成。",
                          agent_version="builtin-1", runtime_kind="NATIVE"),
         ),
-    ), _CI_ARTIFACT_HANDOFF, _CI_ARTIFACT_REVIEW, _CI_REPAIR_REVIEW),
+    ), _CI_ARTIFACT_HANDOFF, _CI_ARTIFACT_REVIEW, _CI_REPAIR_REVIEW, _DSH_CI_ARTIFACT_REVIEW),
     tools=(),
     model_profile_ids=frozenset({"default"}),
     retrieval_profile_ids=frozenset(),

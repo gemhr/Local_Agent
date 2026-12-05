@@ -222,6 +222,7 @@ from core.agent_platform.application import (
 from core.agent_platform.registry import compile_agent_catalog
 from core.agent_platform.registrations import BUSINESS_REGISTRATION_BUNDLE
 from core.agent_platform.opencode_runtime_adapter import OpenCodeRuntimeAdapter
+from core.agent_platform.dsh_runtime_adapter import DshRuntimeAdapter
 from core.agent_platform.runtime_adapter import NativeRuntimeAdapter
 from core.agent_platform.workflow import WorkflowError, WorkflowService
 from core.agent_platform.workflow_artifacts import verify_native_admission
@@ -1471,6 +1472,15 @@ async def lifespan(app: FastAPI):
             f"opencode_adapter_{index}",
             lambda: OpenCodeRuntimeAdapter(instance, runs=external_runs, run_registry=run_registry),
         )
+    runtime_instances = dict(opencode_adapters)
+    dsh_adapter = None
+    if settings.dsh_instance is not None:
+        instance = settings.dsh_instance
+        dsh_adapter = await initialization_stack.create(
+            "dsh_adapter", lambda: DshRuntimeAdapter(instance, runs=external_runs, run_registry=run_registry),
+        )
+        await initialization_stack.run(lambda: dsh_adapter.start(persistence_database), component="dsh_ownership")
+        runtime_instances[instance.instance_id] = dsh_adapter
     runtime_services = await initialization_stack.run(
         lambda: ApplicationRuntimeServices(
             event_journal=event_journal,
@@ -1518,6 +1528,7 @@ async def lifespan(app: FastAPI):
                     else ()
                 ),
                 *((f"opencode_adapter_{index}", adapter) for index, adapter in enumerate(opencode_adapters.values())),
+                *((("dsh_adapter", dsh_adapter),) if dsh_adapter is not None else ()),
                 ("redis_service", redis_service),
                 ("persistence_database", persistence_database),
             ),
@@ -1656,7 +1667,7 @@ async def lifespan(app: FastAPI):
         chat_service,
         agent_registry,
         runtime_adapter=NativeRuntimeAdapter(chat_service),
-        runtime_instances=opencode_adapters,
+        runtime_instances=runtime_instances,
         external_runs=external_runs,
     )
     app.state.agent_application_service = agent_application_service
@@ -1777,6 +1788,8 @@ async def lifespan(app: FastAPI):
     finally:
         runtime_services.begin_shutdown()
         runtime_services.admission_gate.close_admission()
+        if dsh_adapter is not None:
+            await dsh_adapter.close()
         recovery_coordinator.request_stop()
         app.state.runtime_lifecycle_state = RuntimeLifecycleState.SHUTTING_DOWN
         if workflow_service is not None:
@@ -2989,7 +3002,7 @@ async def _authorize_run(
     )
 
 
-async def _authorize_opencode_instance(request: Request, run_id: str, instance_id: str) -> None:
+async def _authorize_external_instance(request: Request, run_id: str, instance_id: str) -> None:
     await _authorize_run(request, run_id, AuthorizationAction.PROCESS)
     try:
         require_agent_application_service().require_workspace_instance(instance_id, request.state.principal, "AGENT_TEXT")
@@ -3230,7 +3243,7 @@ async def v1_chat_endpoint(payload: V1ChatRequest, request: Request):
             request, run_id=run_id, agent_id=payload.agent_id, session_id=payload.session_id
         )
         if payload.runtime_instance_id is not None:
-            await _authorize_opencode_instance(request, run_id, payload.runtime_instance_id)
+            await _authorize_external_instance(request, run_id, payload.runtime_instance_id)
             if payload.file_path:
                 raise HTTPException(status_code=422, detail="RUNTIME_INSTANCE_UNAVAILABLE")
             admission = getattr(require_service(), "admission_gate", None)
@@ -3260,7 +3273,12 @@ async def v1_chat_endpoint(payload: V1ChatRequest, request: Request):
         try:
             await anext(stream)
         except AgentApplicationError as exc:
-            status = 409 if exc.error_code == "RUN_ALREADY_ACCEPTED" else 422
+            if exc.error_code == "RUN_ALREADY_ACCEPTED":
+                status = 409
+            elif exc.error_code in {"DSH_RESOURCE_CLEANUP_PENDING", "DSH_OWNER_UNAVAILABLE", "RUNTIME_SHUTTING_DOWN"}:
+                status = 503
+            else:
+                status = 422
             raise HTTPException(status_code=status, detail=exc.error_code) from None
         except ChatRuntimeTransportError as exc:
             status = 409 if exc.error_code == "RUN_ALREADY_ACCEPTED" else 503
@@ -3382,9 +3400,18 @@ async def runtime_execute_endpoint(payload: RuntimeExecuteRequest, request: Requ
         request, run_id=payload.run_id, agent_id=payload.agent_id, session_id=payload.session_id
     )
     if payload.runtime_instance_id is not None:
-        await _authorize_opencode_instance(request, payload.run_id, payload.runtime_instance_id)
+        await _authorize_external_instance(request, payload.run_id, payload.runtime_instance_id)
 
+    supervisor = None
+    reserved_slot = False
+    if payload.runtime_instance_id is not None and service.runtime_kind(payload.runtime_instance_id) == "DSH":
+        supervisor = getattr(request.app.state, "run_execution_supervisor", None)
+        if supervisor is None:
+            raise HTTPException(status_code=503, detail="RUN_SUPERVISOR_UNAVAILABLE")
+        reserved_slot = await supervisor.acquire_slot()
     try:
+        if supervisor is not None and admission_gate is not None and not admission_gate.accepts_new_runs:
+            raise AgentApplicationError("RUNTIME_SHUTTING_DOWN", "Runtime 正在关闭")
         result = await service.execute(
             ExecutionRequest(
                 agent_id=payload.agent_id,
@@ -3402,9 +3429,14 @@ async def runtime_execute_endpoint(payload: RuntimeExecuteRequest, request: Requ
     except AgentApplicationError as exc:
         if exc.error_code == "RUN_ALREADY_ACCEPTED":
             status_code = 409
-        elif exc.error_code in {"OPENCODE_AUTH_FAILED", "OPENCODE_CONNECTION_FAILED"}:
+        elif exc.error_code in {
+            "OPENCODE_AUTH_FAILED", "OPENCODE_CONNECTION_FAILED", "DSH_STARTUP_FAILED", "DSH_INSTALLATION_UNAVAILABLE",
+            "DSH_RESOURCE_CLEANUP_PENDING", "DSH_OWNER_UNAVAILABLE", "RUNTIME_SHUTTING_DOWN",
+        }:
             status_code = 503
-        elif exc.error_code.startswith("OPENCODE_"):
+        elif exc.error_code == "DSH_CAPABILITY_UNAVAILABLE":
+            status_code = 422
+        elif exc.error_code.startswith(("OPENCODE_", "DSH_")):
             status_code = 502
         else:
             status_code = 409 if exc.error_code.endswith("VERSION_MISMATCH") else 422
@@ -3415,6 +3447,9 @@ async def runtime_execute_endpoint(payload: RuntimeExecuteRequest, request: Requ
         raise HTTPException(
             status_code=500, detail="RUNTIME_EXECUTION_FAILED"
         ) from None
+    finally:
+        if supervisor is not None:
+            supervisor.release_slot(reserved_slot)
 
     response = RuntimeExecuteResponse(
         run_id=result.run_id,
@@ -3998,6 +4033,13 @@ async def cancel_run_endpoint(
     if external_run is not None and external_run.terminal_status is not None:
         return {"status": "already_completed", "run_id": run_id}
     service = require_service()
+    if external_run is not None and external_run.runtime_kind == "DSH":
+        if not await external_runs.request_dsh_cancel(run_id):
+            return {"status": "already_completed", "run_id": run_id}
+        local = _run_registry_for(service).cancel(run_id, CancellationReason.REQUEST_CANCELLED)
+        if local is None:
+            await require_agent_application_service().cancel_detached_external(run_id)
+        return {"status": "cancellation_requested", "run_id": run_id}
     control = _require_runtime_services().durable_run_control
     await control.request_cancel(run_id, CancellationReason.REQUEST_CANCELLED.value)
     # Local handle is only a wake-up acceleration; the durable intent above is

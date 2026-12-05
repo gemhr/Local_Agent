@@ -21,10 +21,14 @@ Prompt 响应或按关联查询的完整助手消息确认终态。HTTP 同步�
 
 `external_runtime_runs` 保存外部 Run 归属、实例目标摘要、Session/Message 引用、观察状态和确认的终态。
 External Run 接纳与 Native lease claim 共用 Run 级事务锁。Client Feed 的终态与外部确认状态同事务提交。
-`/api/v1/chat` 的两条执行路径均在持久接纳后返回事件地址。Native v1 仅接纳尚未取得执行资格的 Run ID，保留派发前的取消意图。
+`/api/v1/chat` 在持久接纳后返回事件地址。Native v1 仅接纳尚未取得执行资格的 Run ID，保留派发前的取消意图。
 现有取消路由记录持久意图并唤醒 `RunRegistry`，已派发的执行由 Adapter 调用原实例的 Session abort，
 仅按关联中止消息确认终态。结果未知时，后台 Feed 发布 `run.observation_lost`，结果查询在原实例恢复后可重新确认。
 重启后 `GET /api/v1/runs/{run_id}/result` 经 Run READ 授权按持久身份重读，可用的最终正文经过业务输出校验。
+
+受信 DSH 实例沿同一执行入口、容量槽和 Run 事务锁接纳。每个 Run 启动一个容器内的 SDK 宿主，由公开 `HarnessClient` 启动固定版本 DSH。宿主初始化后先持久绑定新 Session，再取得一次派发权。正式 `messageId` 在 `session_prompt()` 返回后写入同一外部行。
+
+DSH 的结果需要同一 Session 的正式输入、Turn 和已提交正文，并与有序 Session 事件及已稳定 idle 的完成语义对应。应用层校验业务 Schema 后，`ExternalRunRepository.finish()` 将有界正文、SHA-256、执行引用、正文 Feed 和成功终态同事务提交。已授权结果查询读取该确认记录。派发后缺乏可信终态时，观察状态为 `UNKNOWN`，原 Run 保留一次派发身份。
 
 ### 跨 Runtime 串行 Workflow
 

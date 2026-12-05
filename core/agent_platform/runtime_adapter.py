@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -34,6 +34,23 @@ class RuntimeRequest:
     runtime_instance_id: str | None = None
     require_new_run: bool = False
     workflow_dispatch_token: str | None = None
+    before_dispatch: Callable[..., Awaitable[None]] | None = field(default=None, repr=False)
+    workspace_volume_generation: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class DshTurnEvidence:
+    session_id: str
+    message_id: str
+    turn: int
+    input_seq: int
+    assistant_seq: int
+    terminal_seq: int
+    model_steps: int
+    retry_events: int
+
+
+DSH_CONFIRMED_OUTPUT_BYTES = 16 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +76,7 @@ class ExecutionResult:
     output_disposition: str = "NOT_EVALUATED"
     rejected_output: str | None = field(default=None, repr=False, compare=False)
     external_assistant_id: str | None = None
+    dsh_turn: DshTurnEvidence | None = None
 
 
 @dataclass(frozen=True, slots=True)

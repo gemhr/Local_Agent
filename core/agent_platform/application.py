@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from contextlib import aclosing
 import math
 import json
@@ -13,6 +13,7 @@ from typing import Any, TYPE_CHECKING
 from core.runtime.memory_scope import MemoryAccessContext
 from core.runtime.state import RunStatus, StopReason
 from core.agent_platform.runtime_adapter import (
+    DshTurnEvidence,
     ExecutionResult,
     NativeRuntimeAdapter,
     RuntimeAdapter,
@@ -20,9 +21,11 @@ from core.agent_platform.runtime_adapter import (
     RuntimeRequest,
 )
 from core.runtime.business_output_schema import schema_matches as _schema_matches
-from core.auth import AuthError
+from core.auth import AUTHORIZATION_FORBIDDEN, AuthError
+from core.persistence.repositories.external_runs import ExternalRunConflict
 
 if TYPE_CHECKING:
+    from core.agent_platform.dsh_runtime_adapter import DshRuntimeAdapter
     from core.agent_platform.opencode_runtime_adapter import OpenCodeRuntimeAdapter
     from core.persistence.repositories.external_runs import ExternalRunRepository
 
@@ -105,7 +108,7 @@ class AgentApplicationService:
     def __init__(
         self, chat_service, registry, *,
         runtime_adapter: RuntimeAdapter | None = None,
-        runtime_instances: Mapping[str, OpenCodeRuntimeAdapter] | None = None,
+        runtime_instances: Mapping[str, OpenCodeRuntimeAdapter | DshRuntimeAdapter] | None = None,
         external_runs: ExternalRunRepository | None = None,
     ) -> None:
         self._chat_service = chat_service
@@ -127,6 +130,20 @@ class AgentApplicationService:
             raise AgentApplicationError("RUNTIME_INSTANCE_UNAVAILABLE", "Runtime 实例未启用或不可用于此 Agent")
         return adapter
 
+    @staticmethod
+    def _validate_dsh_capabilities(adapter, registration, definition) -> None:
+        if getattr(adapter, "kind", None) != "DSH":
+            return
+        required = definition.capabilities | getattr(registration, "capabilities", frozenset())
+        if not required.issubset(adapter.capabilities):
+            raise AgentApplicationError("DSH_CAPABILITY_UNAVAILABLE", "DSH 实例不具备此 Agent 所需的能力")
+
+    def runtime_kind(self, instance_id: str | None) -> str | None:
+        if instance_id is None:
+            return "NATIVE"
+        adapter = self._runtime_instances.get(instance_id)
+        return getattr(adapter, "kind", "OPENCODE") if adapter is not None else None
+
     def validate_workflow_step(self, request: ExecutionRequest, principal) -> str | None:
         """复用业务输入、Agent 版本和实例限制，返回外部派发配置的摘要。"""
         self._resolve_request(request)
@@ -143,23 +160,44 @@ class AgentApplicationService:
             raise AgentApplicationError("WORKSPACE_AGENT_UNAVAILABLE", "Agent 不再提供受信文本入口")
         return definition
 
-    def require_workspace_instance(self, instance_id: str, principal, purpose: str) -> str:
+    def workspace_targets(self, principal, space_id) -> dict:
+        targets = {}
+        for instance_id, adapter in self._runtime_instances.items():
+            if not getattr(adapter, "allows_workspace", lambda _: False)(space_id) or "AGENT_TEXT" not in adapter.workspace_purposes():
+                continue
+            try:
+                adapter.require_workflow_access(principal)
+                registration, definition, *_ = self._resolve_request(ExecutionRequest("core_router", ""))
+                self._validate_dsh_capabilities(adapter, registration, definition)
+            except (AuthError, AgentApplicationError):
+                continue
+            targets[instance_id] = adapter
+        return targets
+
+    def require_workspace_instance(self, instance_id: str, principal, purpose: str, *, space_id=None) -> str:
         target = self.require_workflow_instance_access(instance_id, principal)
-        if purpose not in self._runtime_instances[instance_id].workspace_purposes():
+        adapter = self._runtime_instances[instance_id]
+        if purpose not in adapter.workspace_purposes():
             raise AgentApplicationError("RUNTIME_INSTANCE_PURPOSE_DENIED", "实例未获准用于此任务用途")
+        if space_id is not None and not adapter.allows_fixed_workspace(space_id):
+            raise AuthError(AUTHORIZATION_FORBIDDEN, 403)
         return target
 
-    def workspace_runtime_instances(self, principal) -> list[dict]:
+    def workspace_runtime_instances(self, principal, space_id) -> list[dict]:
         instances = [{
             "id": "native", "name": "Native", "kind": "NATIVE", "deployment": None,
             "purposes": ["AGENT_TEXT"], "agent_ids": ["core_router"], "status": "CONFIGURED",
         }]
         for instance_id, adapter in sorted(self._runtime_instances.items()):
+            if getattr(adapter, "kind", None) == "DSH":
+                continue
             try:
                 adapter.require_workflow_access(principal)
             except AuthError:
                 continue
             purposes = adapter.workspace_purposes()
+            if not adapter.allows_fixed_workspace(space_id):
+                purposes = tuple(purpose for purpose in purposes if purpose != "AGENT_TEXT")
             if purposes:
                 instances.append({
                     "id": instance_id, "name": instance_id, "kind": "OPENCODE",
@@ -242,11 +280,15 @@ class AgentApplicationService:
         retrieval_cache_authz_domain: str | None = None,
         memory_access_context: MemoryAccessContext | None = None,
         require_new_run: bool = False,
+        before_dispatch=None,
+        workspace_volume_generation: str | None = None,
     ) -> AsyncIterator[ExecutionEvent]:
         """单次执行并只投影安全 identity、输出 delta 和 terminal。"""
         registration, definition, workflow_id, workflow_version, effective_input = self._resolve_request(request)
         adapter = self._select_runtime(request)
         external_runs = self._external_runs if request.runtime_instance_id is not None else None
+        dsh = getattr(adapter, "kind", None) == "DSH"
+        self._validate_dsh_capabilities(adapter, registration, definition)
         runtime_request = RuntimeRequest(
             agent_id=request.agent_id, input=effective_input, agent_version=definition.agent_version,
             workflow_id=workflow_id, workflow_version=workflow_version,
@@ -254,6 +296,7 @@ class AgentApplicationService:
             retrieval_cache_authz_domain=retrieval_cache_authz_domain, memory_access_context=memory_access_context,
             runtime_instance_id=request.runtime_instance_id,
             require_new_run=require_new_run,
+            before_dispatch=before_dispatch, workspace_volume_generation=workspace_volume_generation,
         )
         result = None
         deferred_deltas: list[str] = []
@@ -264,10 +307,15 @@ class AgentApplicationService:
                         result = event
                         if external_runs is not None:
                             result = self._validate_output(result, definition)
-                            if result.business_output_valid and result.output is not None:
+                            if dsh:
+                                result = await self._finish_dsh(result)
+                            elif result.business_output_valid and result.output is not None:
                                 await external_runs.append_update(result.run_id, "output.delta", {"text": result.output})
-                            await external_runs.finish(result)
+                            if not dsh:
+                                await external_runs.finish(result)
                         break
+                    if dsh and event.kind == "output_delta":
+                        continue
                     if event.kind == "output_delta" and definition.output_schema is not None:
                         deferred_deltas.append(event.text or "")
                         continue
@@ -293,7 +341,7 @@ class AgentApplicationService:
             result = self._apply_registration(result, registration)
         if external_runs is None:
             result = self._validate_output(result, definition)
-        if definition.output_schema is not None and result.business_output_valid:
+        if (dsh and result.output is not None) or (definition.output_schema is not None and result.business_output_valid):
             approved_deltas = [result.output] if request.runtime_instance_id is not None else deferred_deltas
             for delta in approved_deltas:
                 yield ExecutionEvent(
@@ -349,6 +397,36 @@ class AgentApplicationService:
             resolved_memory_profile_id=getattr(definition, "memory_profile_id", None) or "NONE",
         )
 
+    async def _finish_dsh(self, result: ExecutionResult) -> ExecutionResult:
+        if result.output_disposition == "REJECTED":
+            result = replace(result, status=RunStatus.FAILED, stop_reason=StopReason.UNHANDLED_ERROR)
+        try:
+            row = await self._external_runs.finish(result)
+        except ExternalRunConflict:
+            await self._external_runs.observe_unknown(result.run_id)
+            raise AgentApplicationError("DSH_RESULT_UNKNOWN", "无法确认原 DSH 执行的最终结果") from None
+        confirmed = row.dsh_confirmed_result
+        evidence = DshTurnEvidence(**{field.name: confirmed[field.name] for field in fields(DshTurnEvidence)}) if confirmed else None
+        if (
+            row.terminal_status == result.status.value and row.stop_reason == result.stop_reason.value
+            and row.error_code == result.error_code and row.trace_id == result.trace_id
+            and (confirmed["body"] if confirmed else None) == result.output
+            and (confirmed is None or (
+                confirmed["output_disposition"] == result.output_disposition and evidence == result.dsh_turn
+            ))
+        ):
+            return result
+        rejected = row.error_code == "BUSINESS_OUTPUT_INVALID"
+        disposition = confirmed["output_disposition"] if confirmed else ("REJECTED" if rejected else "NOT_EVALUATED")
+        return replace(
+            result, trace_id=row.trace_id, status=RunStatus(row.terminal_status), stop_reason=StopReason(row.stop_reason),
+            error_code=row.error_code, safe_message="返回已保存的 DSH 执行终态",
+            output=confirmed["body"] if confirmed else None, dsh_turn=evidence, rejected_output=None,
+            business_output_valid={"ACCEPTED": True, "REJECTED": False}.get(disposition),
+            business_error_code=row.error_code if rejected else None,
+            output_disposition=disposition,
+        )
+
     async def execute(
         self,
         request: ExecutionRequest,
@@ -358,9 +436,12 @@ class AgentApplicationService:
         adaptive_route: dict | None = None,
         require_new_run: bool = False,
         workflow_dispatch_token: str | None = None,
+        before_dispatch=None,
+        workspace_volume_generation: str | None = None,
     ) -> ExecutionResult:
         registration, definition, workflow_id, workflow_version, effective_input = self._resolve_request(request)
         adapter = self._select_runtime(request)
+        self._validate_dsh_capabilities(adapter, registration, definition)
         runtime_request = RuntimeRequest(
             agent_id=request.agent_id, input=effective_input, agent_version=definition.agent_version,
             workflow_id=workflow_id, workflow_version=workflow_version,
@@ -369,12 +450,22 @@ class AgentApplicationService:
             runtime_instance_id=request.runtime_instance_id,
             require_new_run=require_new_run,
             workflow_dispatch_token=workflow_dispatch_token,
+            before_dispatch=before_dispatch, workspace_volume_generation=workspace_volume_generation,
         )
         single_call = definition.business_options.get("stage13_single_call") is True
         if request.runtime_instance_id is not None:
             if adaptive_route is not None or single_call:
                 raise AgentApplicationError("RUNTIME_INSTANCE_UNAVAILABLE", "Runtime 实例未启用或不可用于此 Agent")
             try:
+                if getattr(adapter, "kind", None) == "DSH" and self._external_runs is not None:
+                    # 先提交再释放活动句柄，让取消端看见原运行或已经提交的终态。
+                    async with aclosing(adapter.stream(runtime_request)) as events:
+                        async for event in events:
+                            if isinstance(event, ExecutionResult):
+                                return await self._finish_dsh(self._validate_output(event, definition))
+                            if event.kind == "control_delta":
+                                await self._external_runs.append_update(event.run_id, "run.progress", {"phase": event.text})
+                    raise AgentApplicationError("RUNTIME_RESULT_MISSING", "Runtime 未返回结构化结果")
                 result = await adapter.execute(runtime_request)
             except RuntimeAdapterError as exc:
                 raise AgentApplicationError(exc.error_code, exc.safe_message) from None
@@ -408,7 +499,12 @@ class AgentApplicationService:
             return None
         output = None
         read_error = None
-        if row.terminal_status in (None, RunStatus.SUCCEEDED.value):
+        if row.runtime_kind == "DSH":
+            if row.dsh_confirmed_result is not None:
+                output = row.dsh_confirmed_result["body"]
+            elif row.observation_state == "UNKNOWN":
+                read_error = row.error_code
+        elif row.terminal_status in (None, RunStatus.SUCCEEDED.value):
             adapter = self._runtime_instances.get(row.instance_id)
             try:
                 if adapter is None:
@@ -434,7 +530,7 @@ class AgentApplicationService:
                     await self._external_runs.observe_unknown(run_id)
                     row = await self._external_runs.get(run_id)
                 read_error = "OPENCODE_RESULT_UNKNOWN"
-        return {
+        response = {
             "run_id": row.run_id,
             "runtime_instance_id": row.instance_id,
             "observation_state": row.observation_state,
@@ -447,13 +543,28 @@ class AgentApplicationService:
             "user_message_id": row.user_message_id,
             "assistant_message_id": row.assistant_message_id,
         }
+        if row.runtime_kind == "DSH":
+            resource = row.dsh_resource
+            response["cancel_reason"] = row.cancel_reason
+            response["resource"] = {
+                "state": resource["state"], "observed": resource.get("observed"),
+                "sdk_shutdown_ack": resource.get("shutdown_ack"),
+            } if resource else None
+        return response
 
     async def cancel_detached_external(self, run_id: str) -> None:
         """已绑定会话失去本地句柄时，仍只对原实例尝试取消。"""
         if self._external_runs is None:
             return
         row = await self._external_runs.get(run_id)
-        if row is None or row.observation_state not in {"ACTIVE", "UNKNOWN"}:
+        if row is None:
+            return
+        if row.runtime_kind == "DSH":
+            adapter = next((item for item in self._runtime_instances.values() if getattr(item, "kind", None) == "DSH"), None)
+            if adapter is not None and row.observation_state in {"ACTIVE", "UNKNOWN"}:
+                await adapter.cancel_detached(row)
+            return
+        if row.observation_state not in {"ACTIVE", "UNKNOWN"}:
             return
         adapter = self._runtime_instances.get(row.instance_id)
         try:

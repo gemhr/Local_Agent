@@ -47,6 +47,16 @@ class WorkflowPublish(WorkspaceInput):
     expected_revision: Revision
 
 
+class RuntimeBind(WorkspaceInput):
+    target_id: Identifier
+    name: Name
+
+
+class RuntimeEdit(WorkspaceInput):
+    name: Name
+    enabled: bool
+
+
 class AgentTask(WorkspaceInput):
     kind: Literal["AGENT"]
     request_id: UUID
@@ -54,7 +64,7 @@ class AgentTask(WorkspaceInput):
     expected_revision: Revision | None = None
     agent_id: Identifier | None = None
     agent_version: Identifier | None = None
-    runtime_kind: Literal["NATIVE", "OPENCODE"]
+    runtime_kind: Literal["NATIVE", "OPENCODE", "DSH"]
     runtime_instance_id: Identifier | None = None
     input: Instruction
     timeout_seconds: Annotated[int, Field(strict=True, ge=1, le=120)] | None = None
@@ -68,8 +78,8 @@ class AgentTask(WorkspaceInput):
                 raise ValueError("保存的 Agent 仅支持 Native")
         elif self.agent_id is None or self.agent_version is None or self.expected_revision is not None:
             raise ValueError("必须指定注册 Agent 与版本")
-        if (self.runtime_kind == "OPENCODE") != (self.runtime_instance_id is not None):
-            raise ValueError("仅 OpenCode 需要受信实例 ID")
+        if (self.runtime_kind != "NATIVE") != (self.runtime_instance_id is not None):
+            raise ValueError("外部 Runtime 需要实例 ID")
         return self
 
 

@@ -12,6 +12,18 @@ type Agent = {
   base_agent_id: string; base_agent_version: string; instructions: string
 }
 type Instance = { id: string; name: string; kind: string; deployment: string | null; purposes: string[]; status: string }
+type RuntimeTarget = { id: string; kind: string; deployment: string; shared: boolean; capabilities: string[] }
+type RuntimeBinding = Partial<RuntimeTarget> & {
+  id: string; name: string; target_id: string; approved: boolean; enabled: boolean; can_manage: boolean; can_execute: boolean
+  last_execution: string | null
+  environment: { passed: boolean; checked_at: string; version?: string; code?: string } | null
+}
+const capabilityLabels: Record<string, string> = {
+  general_chat: '普通对话', planning: '规划', text_execution: '文本任务', file_read: '文件读取',
+  file_write: '受控写入', streaming: '消息及工具进展', cancel: '平台取消', result_readback: '确认结果读取',
+  structured_output: '结构化输出校验',
+}
+function runtimeName(kind?: string) { return kind === 'DSH' ? 'DeepSeek Harness' : kind === 'OPENCODE' ? 'OpenCode' : kind ?? '目标不可用' }
 type Step = { id?: string; task_id?: string; agent_id: string; agent_version: string; runtime_kind: string; instruction: string; result_contract?: string; requires_approval: boolean }
 type Template = {
   id: string; version: string; instructions_editable: boolean; requires_ci_input: boolean
@@ -184,7 +196,8 @@ function WorkflowForm(props: PageProps & {
   const [draft, setDraft] = useState(saved)
   const dirty = Object.keys(saved).some(key => draft[key as keyof Draft] !== saved[key as keyof Draft])
   const { save, busy, error } = useMutation(props)
-  const choices = runtimes.filter(instance => instance.purposes.includes(template.runtime_purpose)
+  const dshWorkflow = template.runtime_purpose === 'DSH_WORKFLOW_CI_ARTIFACT'
+  const choices = runtimes.filter(instance => (dshWorkflow ? instance.kind === 'DSH' : instance.purposes.includes(template.runtime_purpose))
     && (!template.fixed_runtime_instance_id || instance.id === template.fixed_runtime_instance_id))
   const update = (key: keyof Draft, value: string) => setDraft(previous => ({ ...previous, [key]: value }))
 
@@ -210,14 +223,14 @@ function WorkflowForm(props: PageProps & {
         value={draft.name} onChange={event => update('name', event.target.value)} /></div>
       <div><label htmlFor="workflow-description">描述</label><input id="workflow-description" maxLength={1000}
         value={draft.description} onChange={event => update('description', event.target.value)} /></div>
-      <div><label htmlFor="workflow-runtime">OpenCode 实例</label><select id="workflow-runtime" value={draft.runtime_instance_id ?? ''}
+      <div><label htmlFor="workflow-runtime">{dshWorkflow ? 'DeepSeek Harness 绑定' : 'OpenCode 实例'}</label><select id="workflow-runtime" value={draft.runtime_instance_id ?? ''}
         onChange={event => update('runtime_instance_id', event.target.value)}>
         <option value="">请选择获准实例</option>
         {choices.map(instance => <option key={instance.id} value={instance.id}>{instance.name} · {instance.deployment}</option>)}
       </select>
-      {choices.length === 0 && <p className="muted">当前身份没有符合此模板用途的 OpenCode 实例，草稿仍可保存。</p>}</div>
+      {choices.length === 0 && <p className="muted">当前没有符合此模板用途的运行实例，草稿仍可保存。</p>}</div>
       {template.steps.map((step, index) => {
-        const field = step.runtime_kind === 'OPENCODE' ? 'external_instruction' : 'native_instruction'
+        const field = step.runtime_kind === 'NATIVE' ? 'native_instruction' : 'external_instruction'
         return <section className="workflow-step" key={step.id}>
           <h3>{index + 1} · {step.runtime_kind}</h3>
           <p className="muted">{step.agent_id} @{step.agent_version} · {step.result_contract}{step.requires_approval && ' · 产物验证后审批'}</p>
@@ -313,11 +326,65 @@ const purposeLabels: Record<string, string> = {
 
 export function RuntimePage(props: PageProps) {
   const runtimes = useQuery<Instance[]>(props, 'runtime-instances')
+  const directory = useQuery<{ targets: RuntimeTarget[]; bindings: RuntimeBinding[] }>(props, 'runtime-bindings')
+  const [target, setTarget] = useState('')
+  const [name, setName] = useState('')
+  const { save, busy, error } = useMutation(props)
+  const refresh = () => { directory.reload(); runtimes.reload() }
   return <>
     <Heading title="Runtime" detail="查看当前身份可使用的受信实例和已授权用途。" />
+    {error && <Banner tone="error">{error}</Banner>}
+    {directory.data ? <>
+      {directory.data.targets.length > 0 && <section className="panel">
+        <h2>绑定 Runtime</h2>
+        <form className="definition-form" onSubmit={event => {
+          event.preventDefault()
+          void save('runtime-bindings', 'POST', { target_id: target, name }, () => { setName(''); refresh() })
+        }}>
+          <label htmlFor="runtime-target">批准的目标</label>
+          <select id="runtime-target" required value={target} onChange={event => setTarget(event.target.value)}>
+            <option value="">请选择目标</option>
+            {directory.data.targets.map(item => <option key={item.id} value={item.id}>{runtimeName(item.kind)} · {item.id}</option>)}
+          </select>
+          <label htmlFor="runtime-name">实例名称</label>
+          <input id="runtime-name" required maxLength={120} value={name} onChange={event => setName(event.target.value)} />
+          <button className="button primary" disabled={busy}>创建绑定</button>
+        </form>
+      </section>}
+      <div className="overview-grid">{directory.data.bindings.map(item =>
+        <section className="panel" key={item.id}>
+          <header className="panel-heading"><h2>{item.name}</h2><span className="role-badge">{item.enabled ? '已启用' : '已禁用'}</span></header>
+          <p>{runtimeName(item.kind)} · {item.kind === 'DSH' ? 'Linux Docker' : item.deployment} · {item.environment?.version ?? '版本待检查'}</p>
+          <p>{item.approved ? '已获目标授权' : '目标授权或修订已失效'} · {item.shared ? '与其他已授权 Space 共享工作卷' : '绑定当前 Space'} · {item.can_execute ? '可以创建任务' : '当前不可执行'}</p>
+          <p>{item.environment?.passed ? '环境检查通过' : item.environment ? '环境检查失败' : '尚未检查'}
+            {item.environment && ` · ${new Date(item.environment.checked_at).toLocaleString()}`}</p>
+          {item.last_execution && <p>最近执行 · {({ SUCCEEDED: '已完成', FAILED: '已失败', CANCELLED: '已取消', UNKNOWN: '待核实', ACTIVE: '执行中', CREATED: '已接纳' } as Record<string, string>)[item.last_execution] ?? item.last_execution}</p>}
+          <details><summary>能力与限制</summary>
+            <p>{item.capabilities?.map(value => capabilityLabels[value] ?? value).join('、')}</p>
+            {item.kind === 'DSH' && <p>仅批准目录可写入。支持平台取消。逐 Prompt 取消、历史 Session 续跑、实时工具审批及完整用量暂不可用。环境检查不运行模型推理。</p>}
+          </details>
+          {item.can_manage && <form className="definition-form" onSubmit={event => {
+            event.preventDefault()
+            const value = new FormData(event.currentTarget).get('name')
+            void save(`runtime-bindings/${item.id}`, 'PUT', { name: value, enabled: item.enabled }, refresh)
+          }}>
+            <label htmlFor={`name-${item.id}`}>实例名称</label>
+            <input key={item.name} id={`name-${item.id}`} name="name" defaultValue={item.name} required maxLength={120} />
+            <div className="form-actions">
+            <button className="button secondary" disabled={busy}>保存名称</button>
+            <button type="button" className="button secondary" disabled={busy || !item.approved} onClick={() =>
+              void save(`runtime-bindings/${item.id}/check`, 'POST', {}, refresh)}>环境检查</button>
+            <button type="button" className="button secondary" disabled={busy || (!item.enabled && (!item.approved || !item.environment?.passed))} onClick={() =>
+              void save(`runtime-bindings/${item.id}`, 'PUT', { name: item.name, enabled: !item.enabled }, refresh)}>{item.enabled ? '禁用' : '启用'}</button>
+            <button type="button" className="button secondary" disabled={busy} onClick={() =>
+              void save(`runtime-bindings/${item.id}`, 'DELETE', {}, refresh)}>解除绑定</button>
+            </div>
+          </form>}
+        </section>)}</div>
+    </> : <Loading error={directory.error} retry={directory.reload} />}
     {runtimes.data ? <div className="overview-grid">
-      {runtimes.data.map(item => <section className="panel" key={`${item.kind}:${item.id}`}>
-        <header className="panel-heading"><h2>{item.name}</h2><span className="role-badge">{item.status}</span></header>
+      {runtimes.data.filter(item => item.status === 'CONFIGURED').map(item => <section className="panel" key={`${item.kind}:${item.id}`}>
+        <header className="panel-heading"><h2>{item.name}</h2><span className="role-badge">已配置</span></header>
         <p>{item.kind}{item.deployment && ` · ${item.deployment}`}</p>
         <ul className="runtime-purposes">{item.purposes.map(purpose => <li key={purpose}>{purposeLabels[purpose]}</li>)}</ul>
         {item.deployment === 'MANAGED' && <p className="muted">当前为同机托管模拟。</p>}
@@ -348,9 +415,12 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
   const workflow = workflows.find(item => item.id === workflowId)
   const release = version === null ? workflow?.versions[0] : workflow?.versions.find(item => item.version === version)
   const invalidVersion = version !== null && !release
-  const textInstances = runtimes.filter(item => item.kind === 'OPENCODE' && item.purposes.includes('AGENT_TEXT'))
   const base = catalog.agents[0]
-  const canSubmit = mode === 'WORKFLOW' ? !!release : !!base && (!configId || !!config) && (runtime === 'NATIVE' || !!instanceId)
+  const textInstances = runtimes.filter(item => item.kind === runtime && item.purposes.includes('AGENT_TEXT'))
+  const hasRuntime = (kind: string) => base?.runtime_kinds.includes(kind) &&
+    runtimes.some(item => item.kind === kind && item.purposes.includes('AGENT_TEXT'))
+  const canSubmit = mode === 'WORKFLOW' ? !!release : !!base && (!configId || !!config) &&
+    (runtime === 'NATIVE' || textInstances.some(item => item.id === instanceId))
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -361,7 +431,7 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
     } : {
       kind: 'AGENT', runtime_kind: runtime, input,
       ...(config ? { config_id: config.id, expected_revision: config.revision } : { agent_id: base.id, agent_version: base.version }),
-      ...(runtime === 'OPENCODE' && { runtime_instance_id: instanceId }),
+      ...(runtime !== 'NATIVE' && { runtime_instance_id: instanceId }),
       ...(timeout && { timeout_seconds: Number(timeout) }),
     }
     const serialized = JSON.stringify(payload)
@@ -391,11 +461,12 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
             <option value="">注册入口 · {base?.id} @{base?.version}</option>
             {agents.map(item => <option key={item.id} value={item.id}>{item.name} · 修订 {item.revision}</option>)}
           </select></div>
-          <div><label htmlFor="task-runtime">Runtime</label><select id="task-runtime" value={runtime} onChange={event => setRuntime(event.target.value)}>
-            <option value="NATIVE">Native</option><option value="OPENCODE" disabled={!!configId || textInstances.length === 0}>OpenCode</option>
+          <div><label htmlFor="task-runtime">Runtime</label><select id="task-runtime" value={runtime} onChange={event => { setRuntime(event.target.value); setInstanceId('') }}>
+            <option value="NATIVE">Native</option><option value="OPENCODE" disabled={!!configId || !hasRuntime('OPENCODE')}>OpenCode</option>
+            <option value="DSH" disabled={!!configId || !hasRuntime('DSH')}>DeepSeek Harness</option>
           </select>
-          {textInstances.length === 0 && !configId && <p className="muted">当前没有获准用于单 Agent 的 OpenCode 实例。</p>}</div>
-          {runtime === 'OPENCODE' && <div><label htmlFor="task-instance">OpenCode 实例</label><select id="task-instance" value={instanceId} required onChange={event => setInstanceId(event.target.value)}>
+          {configId && <p className="muted">已保存的 Agent 配置使用 Native。</p>}</div>
+          {runtime !== 'NATIVE' && <div><label htmlFor="task-instance">{runtimeName(runtime)} 实例</label><select id="task-instance" value={instanceId} required onChange={event => setInstanceId(event.target.value)}>
             <option value="">请选择实例</option>
             {textInstances.map(item => <option key={item.id} value={item.id}>{item.name} · {item.deployment}</option>)}
           </select></div>}

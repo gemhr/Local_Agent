@@ -29,6 +29,7 @@ type RepairArtifact = {
 type Step = {
   step_id: string; attempt: number; position: number; status: string; platform_run_id: string | null
   agent_id: string; agent_version: string; runtime_kind: string; runtime_instance_id: string | null
+  runtime_evidence?: { kind: string; session_id: string; message_id: string; turn: number }
   runtime_status: string | null; runtime_observation: string | null; result_available: boolean
   reason: string | null; artifact_ref?: Artifact
 }
@@ -37,6 +38,7 @@ type Replay = { replay_id: string; technical_status: string; receipt_digest: str
 type RepairGate = { decision: 'PASS' | 'FAIL' | 'BLOCKED'; url: string; baseline_run_id: string; candidate_run_id: string }
 type Detail = Task & {
   result?: Result; configuration_revision?: number; runtime_instance_id?: string; input_digest?: string
+  resource_status?: string; cancel_reason?: string
   workflow?: {
     approval?: Approval; steps: Step[]; status: string; current_step: string; reason?: string
     repair_artifact_available?: boolean
@@ -357,7 +359,8 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
         {wf ? <ol className="workflow-timeline">{wf.steps.map(step => <li key={step.step_id} className="panel">
           <header className="panel-heading"><span className="step-number">{step.position + 1}</span>
             <div><h2>{step.step_id} · {step.runtime_kind}</h2><p className="muted">{step.agent_id} @{step.agent_version}
-              {step.runtime_instance_id && ` · ${step.runtime_instance_id}`}</p></div>
+              {step.runtime_instance_id && ` · ${step.runtime_instance_id}`}</p>
+              {step.runtime_evidence && <p className="muted identifier">DSH Turn {step.runtime_evidence.turn} · {step.runtime_evidence.message_id}</p>}</div>
             <Status value={step.status === 'RESERVED'
               ? step.runtime_status ?? (step.runtime_observation === 'UNKNOWN' ? 'UNKNOWN' : step.status)
               : step.status} />
@@ -383,6 +386,11 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
           <div><dt>来源状态</dt><dd>{task.source_status}</dd></div>
           {wf && <div><dt>{task.status === 'WAITING_APPROVAL' || task.status === 'AWAITING_OWNER' ? '下一步骤' : '当前步骤'}</dt><dd>{wf.current_step}</dd></div>}
           {task.runtime_instance_id && <div><dt>Runtime 实例</dt><dd>{task.runtime_instance_id}</dd></div>}
+          {task.runtime_kind === 'DSH' && task.resource_status && <div><dt>运行资源</dt><dd>{
+            task.resource_status === 'REMOVED' ? '已回收' : task.resource_status === 'UNCONFIRMED' ? '回收待确认' : '运行中或待回收'
+          }</dd></div>}
+          {task.runtime_kind === 'DSH' && task.status === 'UNKNOWN' && <div><dt>结果</dt><dd>执行结果待确认</dd></div>}
+          {task.cancel_reason && <div><dt>取消原因</dt><dd>{task.cancel_reason === 'REQUEST_CANCELLED' ? '用户取消请求' : task.cancel_reason}</dd></div>}
           {task.configuration_revision && <div><dt>配置修订</dt><dd>{task.configuration_revision}</dd></div>}
           {task.input_digest && <div><dt>输入摘要</dt><dd className="identifier">{task.input_digest}</dd></div>}
           <div><dt>创建</dt><dd>{stamp(task.created_at)}</dd></div>

@@ -11,7 +11,7 @@ from sqlalchemy import select
 
 from core.agent_platform.ci_diagnosis_tools import strict_object
 from core.agent_platform.ci_status import INPUT_SCHEMA, OUTPUT_SCHEMA
-from core.persistence.models import ExternalRunRow, WorkflowStepRunRow
+from core.persistence.models import ExternalRunRow, WorkflowStepRunRow, WorkflowVersionRow
 from core.runtime.business_output_schema import schema_matches
 from core.runtime.run_control import WorkflowArtifactAdmissionRejected
 
@@ -170,25 +170,50 @@ def _artifact_binding(run, producer):
     }
 
 
-def validate_output(workspace, run, producer, output):
+def validate_bytes(run, output, raw, *, expected_output_path):
     value = _parse(output, _OUTPUT_SCHEMA, "WORKFLOW_OUTPUT_INVALID")
     incident_id = _uuid(value["incident_id"], "WORKFLOW_OUTPUT_INVALID")
     if incident_id != run.handoff_input["incident_id"]:
         raise WorkflowArtifactError("WORKFLOW_CI_BINDING_MISMATCH")
-    binding = _artifact_binding(run, producer)
-    if value["artifact_path"] != binding["relative_path"]:
+    if value["artifact_path"] != expected_output_path:
         raise WorkflowArtifactError("WORKFLOW_ARTIFACT_PATH_INVALID")
-    raw, file_identity = _read(workspace, run.workflow_run_id, producer.artifact_directory)
     artifact = _parse(raw, _FILE_SCHEMA, "WORKFLOW_ARTIFACT_JSON_INVALID")
     execution_id = _uuid(artifact["execution_id"], "WORKFLOW_ARTIFACT_JSON_INVALID")
     if execution_id != run.handoff_input["execution_id"]:
         raise WorkflowArtifactError("WORKFLOW_CI_BINDING_MISMATCH")
+    return initial_query(incident_id, execution_id)
+
+
+def validate_output(workspace, run, producer, output, *, expected_output_path=None, directory=None):
+    binding = _artifact_binding(run, producer)
+    raw, file_identity = _read(workspace, run.workflow_run_id, directory if directory is not None else producer.artifact_directory)
+    query = validate_bytes(run, output, raw,
+                           expected_output_path=expected_output_path or binding["relative_path"])
     return ({**binding, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest(), "file_identity": file_identity},
-            initial_query(incident_id, execution_id))
+            query)
 
 
 def freeze_native_input(query):
     return _dump(query)
+
+
+def dsh_turn_ref(row):
+    proof = row.dsh_confirmed_result if row is not None and row.runtime_kind == "DSH" else None
+    sequences = ("turn", "input_seq", "terminal_seq", "assistant_seq")
+    if (not isinstance(proof, dict) or row.terminal_status != "SUCCEEDED" or row.error_code
+            or proof.get("version") != 1 or any(type(proof.get(key)) is not int for key in sequences)
+            or proof["turn"] < 1 or not 0 <= proof["input_seq"] < proof["assistant_seq"] < proof["terminal_seq"]
+            or not row.external_session_id or not row.user_message_id
+            or proof.get("session_id") != row.external_session_id or proof.get("message_id") != row.user_message_id
+            or not isinstance(proof.get("body"), str)
+            or hashlib.sha256(proof["body"].encode("utf-8")).hexdigest() != proof.get("sha256")):
+        return None
+    return {
+        "kind": "DSH_TURN", "instance_id": row.instance_id, "platform_run_id": row.run_id,
+        "trace_id": row.trace_id, "target_digest": row.target_digest,
+        **{key: proof[key] for key in ("session_id", "message_id", "turn", "input_seq",
+                                       "terminal_seq", "assistant_seq", "sha256")},
+    }
 
 
 def verify_frozen_input(workspace, run, producer, native_input):
@@ -213,7 +238,7 @@ async def verify_native_admission(session, run, native_step, native_input, *, ru
         WorkflowStepRunRow.workflow_run_id == native_step.workflow_run_id, WorkflowStepRunRow.position == 0,
     ))
     binding_error = "WORKFLOW_ARTIFACT_BINDING_INVALID"
-    if (producer is None or producer.runtime_kind != "OPENCODE" or producer.status != "SUCCEEDED"
+    if (producer is None or producer.runtime_kind not in {"OPENCODE", "DSH"} or producer.status != "SUCCEEDED"
             or producer.runtime_status != "SUCCEEDED" or producer.platform_run_id is None):
         raise WorkflowArtifactAdmissionRejected(binding_error)
     external = await session.get(ExternalRunRow, producer.platform_run_id)
@@ -221,8 +246,33 @@ async def verify_native_admission(session, run, native_step, native_input, *, ru
             or external.instance_id != producer.runtime_instance_id or external.agent_id != producer.agent_id
             or external.agent_version != producer.agent_version or external.tenant_id != run.tenant_id
             or external.user_id != str(run.owner_user_id)
-            or external.session_id != f"{run.workflow_run_id}:{producer.step_id}"
-            or not all((external.external_session_id, external.user_message_id, external.assistant_message_id))
+            or external.runtime_kind != producer.runtime_kind
+            or external.session_id != f"{run.workflow_run_id}:{producer.step_id}"):
+        raise WorkflowArtifactAdmissionRejected(binding_error)
+    if producer.runtime_kind == "DSH":
+        from core.agent_platform.dsh_workflow_artifact import frozen_root, source_path
+
+        source = producer.artifact_ref or {}
+        version = await session.get(WorkflowVersionRow, (run.workflow_id, run.workflow_version))
+        saved = (version.definition_snapshot or {}).get("dsh_binding", {}) if version is not None else {}
+        if (producer.result_ref is None or producer.result_ref != dsh_turn_ref(external)
+                or not saved or version.definition_digest != run.definition_digest
+                or saved.get("runtime_execution_digest") != external.target_digest
+                or saved.get("runtime_instance_id") != source.get("binding_id")
+                or saved.get("runtime_target_id") != external.instance_id
+                or saved.get("runtime_revision") != producer.runtime_target_digest
+                or saved.get("runtime_environment", {}).get("volume_generation") != source.get("source_volume_generation")
+                or source.get("runtime_revision") != producer.runtime_target_digest
+                or source.get("source_daemon") != (external.dsh_resource or {}).get("daemon_id")
+                or source.get("space_id") != str(run.space_id)
+                or source.get("source_path") != source_path(run.workflow_run_id)):
+            raise WorkflowArtifactAdmissionRejected(binding_error)
+        try:
+            verify_frozen_input(frozen_root(), run, producer, native_input)
+        except WorkflowArtifactError as exc:
+            raise WorkflowArtifactAdmissionRejected(exc.code) from None
+        return
+    if (not all((external.external_session_id, external.user_message_id, external.assistant_message_id))
             or producer.result_ref != {
                 "kind": "OPENCODE_MESSAGE", "instance_id": external.instance_id, "session_id": external.external_session_id,
                 "user_message_id": external.user_message_id, "message_id": external.assistant_message_id,

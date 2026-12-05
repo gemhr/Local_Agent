@@ -575,13 +575,14 @@ class ClientDeliveryEventRow(PersistenceBase):
 
 
 class ExternalRunRow(PersistenceBase):
-    """外部执行的身份与已确认状态。正文与原始事件由外部服务保存。"""
+    """外部执行身份、终态及 DSH 的有界确认结果。"""
 
     __tablename__ = "external_runtime_runs"
 
     run_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     trace_id: Mapped[str] = mapped_column(String(255), nullable=False)
     instance_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    runtime_kind: Mapped[str] = mapped_column(String(16), nullable=False, server_default=text("'OPENCODE'"))
     target_digest: Mapped[str] = mapped_column(String(64), nullable=False)
     tenant_id: Mapped[str] = mapped_column(String(64), nullable=False)
     user_id: Mapped[str] = mapped_column(String(36), nullable=False)
@@ -592,6 +593,8 @@ class ExternalRunRow(PersistenceBase):
     external_session_id: Mapped[str | None] = mapped_column(String(255))
     user_message_id: Mapped[str | None] = mapped_column(String(255))
     assistant_message_id: Mapped[str | None] = mapped_column(String(255))
+    dsh_confirmed_result: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    dsh_resource: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     observation_state: Mapped[str] = mapped_column(String(16), nullable=False)
     terminal_status: Mapped[str | None] = mapped_column(String(16))
     stop_reason: Mapped[str | None] = mapped_column(String(64))
@@ -601,6 +604,12 @@ class ExternalRunRow(PersistenceBase):
     updated_at: Mapped[object] = mapped_column(DateTime(timezone=True), nullable=False, server_default=text("now()"))
 
     __table_args__ = (
+        CheckConstraint("runtime_kind IN ('OPENCODE', 'DSH')", name="ck_external_runtime_runs_kind"),
+        CheckConstraint(
+            "(dsh_confirmed_result IS NOT NULL) = "
+            "(runtime_kind = 'DSH' AND COALESCE(terminal_status = 'SUCCEEDED', false))",
+            name="ck_external_runtime_runs_dsh_result",
+        ),
         CheckConstraint(
             "observation_state IN ('CREATED', 'ACTIVE', 'UNKNOWN', 'TERMINAL')",
             name="ck_external_runtime_runs_observation_state",
@@ -718,6 +727,27 @@ class WorkspaceWorkflowRow(PersistenceBase):
     revision: Mapped[int] = mapped_column(Integer)
     published_revision: Mapped[int | None] = mapped_column(Integer)
     latest_version: Mapped[int] = mapped_column(Integer)
+
+
+class WorkspaceRuntimeBindingRow(PersistenceBase):
+    __tablename__ = "workspace_runtime_bindings"
+    __table_args__ = (
+        ForeignKeyConstraint(("space_id", "tenant_id"), ("spaces.id", "spaces.tenant_id")),
+        ForeignKeyConstraint(("owner_user_id", "tenant_id"), ("users.id", "users.tenant_id")),
+        Index("ix_workspace_runtime_bindings_space", "space_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    space_id: Mapped[UUID] = mapped_column(Uuid)
+    tenant_id: Mapped[str] = mapped_column(String(64))
+    owner_user_id: Mapped[UUID] = mapped_column(Uuid)
+    name: Mapped[str] = mapped_column(String(120))
+    target_id: Mapped[str] = mapped_column(String(64))
+    target_revision: Mapped[str] = mapped_column(String(64))
+    enabled: Mapped[bool] = mapped_column(Boolean)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    environment: Mapped[dict | None] = mapped_column(JSONB)
 
 
 class WorkspaceAgentSubmissionRow(PersistenceBase):
@@ -1870,6 +1900,7 @@ CANONICAL_TABLES = (
     "workspace_agents",
     "workspace_workflows",
     "workspace_agent_submissions",
+    "workspace_runtime_bindings",
     "evaluation_jobs",
     "evaluation_results",
     "outbox_events",

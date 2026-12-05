@@ -47,6 +47,7 @@ class StepEvidence:
     validation_error: str | None = None
     validation_retryable: bool = False
     native_output: str | None = None
+    artifact_directory: list | None = None
 
 
 def _set_status(run, status, reason=None):
@@ -215,7 +216,7 @@ class WorkflowRepository:
                 return None
             if run.repair_baseline is None and run.approval_phase is not None and step.position == 1:
                 await require_dispatch_approval(session, run, step)
-            if step.runtime_kind == "OPENCODE":
+            if step.runtime_kind in {"OPENCODE", "DSH"}:
                 if (definition_digest != run.definition_digest or runtime_target_digest is None
                         or step.runtime_target_digest not in (None, runtime_target_digest)):
                     return None
@@ -238,13 +239,14 @@ class WorkflowRepository:
                     await to_thread(repair.require_pristine, run.repair_baseline)
             elif run.handoff_input is not None:
                 if step.position == 0:
-                    if effective_input is None or prepare_artifact is None:
+                    if effective_input is None or (prepare_artifact is None and step.runtime_kind != "DSH"):
                         return None
                     if step.platform_run_id is None:
                         step.input_digest = canonical_payload_digest(effective_input)
                     elif canonical_payload_digest(effective_input) != step.input_digest:
                         return None
-                    step.artifact_directory = prepare_artifact(step.platform_run_id is None, step.artifact_directory)
+                    if prepare_artifact is not None:
+                        step.artifact_directory = prepare_artifact(step.platform_run_id is None, step.artifact_directory)
                 elif step.bound_input is None or step.bound_input != effective_input:
                     return None
             if step.platform_run_id is None:
@@ -266,17 +268,21 @@ class WorkflowRepository:
         if run_id is None:
             return StepEvidence("PENDING")
         async with self.database.session() as session:
-            if step.runtime_kind == "OPENCODE":
+            if step.runtime_kind in {"OPENCODE", "DSH"}:
                 row = await session.get(ExternalRunRow, run_id)
                 if row is None:
                     return StepEvidence("RESERVED")
                 run = await session.get(WorkflowRunRow, step.workflow_run_id)
-                if (row.instance_id != step.runtime_instance_id or row.agent_id != step.agent_id
+                if (row.runtime_kind != step.runtime_kind or row.instance_id != step.runtime_instance_id or row.agent_id != step.agent_id
                         or row.agent_version != step.agent_version or row.tenant_id != run.tenant_id
                         or row.user_id != str(run.owner_user_id)
                         or row.session_id != f"{run.workflow_run_id}:{step.step_id}"):
                     return StepEvidence("UNVERIFIED", reason="WORKFLOW_RUNTIME_BINDING_MISMATCH")
                 ref = None
+                if step.runtime_kind == "DSH":
+                    from core.agent_platform.workflow_artifacts import dsh_turn_ref
+
+                    return StepEvidence(row.observation_state, row.terminal_status, dsh_turn_ref(row), row.error_code)
                 if (row.terminal_status == "SUCCEEDED" and not row.error_code
                         and row.external_session_id and row.user_message_id and row.assistant_message_id):
                     ref = {"kind": "OPENCODE_MESSAGE", "instance_id": row.instance_id,
@@ -341,6 +347,8 @@ class WorkflowRepository:
             if current.platform_run_id != step.platform_run_id:
                 return False
             current.runtime_status = evidence.runtime_status
+            if evidence.artifact_directory is not None:
+                current.artifact_directory = evidence.artifact_directory
             current.result_ref = evidence.result_ref
             current.reason = evidence.reason
             if run.cancel_requested:

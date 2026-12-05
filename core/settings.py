@@ -111,6 +111,94 @@ class OpenCodeInstanceSettings:
     allowed_principals: frozenset[tuple[str, uuid.UUID]] = field(default_factory=frozenset, repr=False)
     use_instance_tool_permissions: bool = False
     repair_repository: str | None = None
+    workspace_spaces: frozenset[uuid.UUID] = frozenset()
+
+
+@dataclass(frozen=True)
+class DshInstanceSettings:
+    instance_id: str
+    image_id: str
+    workspace_volume: str
+    credential_env: str
+    allowed_principals: frozenset[tuple[str, uuid.UUID]] = field(repr=False)
+    tenant_id: str = field(init=False)
+    workspace_spaces: frozenset[uuid.UUID] = frozenset()
+    workspace_daemon_id: str | None = None
+    workspace_volume_identity: str | None = None
+
+    def __post_init__(self) -> None:
+        tenants = {tenant_id for tenant_id, _ in self.allowed_principals}
+        if len(tenants) > 1:
+            raise SettingsValidationError(
+                SETTINGS_VALIDATION_ERROR, "LOCAL_AGENT_DSH_INSTANCE", "MULTIPLE_WORKSPACE_TENANTS",
+            )
+        tenant_id = next(iter(tenants), "")
+        if not tenant_id.strip():
+            raise SettingsValidationError(
+                SETTINGS_VALIDATION_ERROR, "LOCAL_AGENT_DSH_INSTANCE", "INVALID_TRUSTED_TARGET",
+            )
+        object.__setattr__(self, "tenant_id", tenant_id)
+
+
+def _instance_principals(grants: object, field_name: str) -> frozenset[tuple[str, uuid.UUID]]:
+    try:
+        if not isinstance(grants, list):
+            raise ValueError
+        principals = set()
+        for grant in grants:
+            if (
+                not isinstance(grant, dict)
+                or grant.keys() != {"tenant_id", "user_id"}
+                or any(not isinstance(value, str) or not value.strip() for value in grant.values())
+            ):
+                raise ValueError
+            principals.add((grant["tenant_id"], uuid.UUID(grant["user_id"])))
+    except ValueError:
+        raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, field_name, "INVALID_ALLOWED_PRINCIPALS") from None
+    return frozenset(principals)
+
+
+def _env_dsh_instance() -> DshInstanceSettings | None:
+    name = "LOCAL_AGENT_DSH_INSTANCE"
+    raw = os.getenv(name)
+    if raw is None:
+        return None
+    try:
+        entry = json.loads(raw)
+    except ValueError:
+        raise SettingsValidationError(SETTINGS_PARSE_ERROR, name, "INVALID_JSON") from None
+    fields = {
+        "instance_id": ENVIRONMENT_ID_PATTERN,
+        "image_id": re.compile(r"sha256:[0-9a-f]{64}"),
+        "workspace_volume": re.compile(r"localagent-dsh-[a-z0-9][a-z0-9-]{0,47}"),
+        "credential_env": re.compile(r"DEEPSEEK_API_KEY|LOCAL_AGENT_REMOTE_API_KEY"),
+    }
+    if (
+        not isinstance(entry, dict)
+        or not fields.keys() | {"allowed_principals"} <= entry.keys()
+        or entry.keys() - fields.keys() - {"allowed_principals", "workspace"}
+        or any(not isinstance(entry[key], str) or not pattern.fullmatch(entry[key]) for key, pattern in fields.items())
+    ):
+        raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "INVALID_TRUSTED_TARGET")
+    grants = _instance_principals(entry["allowed_principals"], name)
+    if entry["instance_id"] == "native":
+        raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "INVALID_TRUSTED_TARGET")
+    workspace = entry.get("workspace", {})
+    try:
+        if "workspace" in entry and (
+            not isinstance(workspace, dict) or workspace.keys() != {"spaces", "daemon_id", "volume_identity"}
+            or not isinstance(workspace["spaces"], list) or not workspace["spaces"]
+            or not re.fullmatch(r"[A-Za-z0-9:_-]{1,128}", workspace["daemon_id"])
+        ):
+            raise ValueError
+        spaces = frozenset(uuid.UUID(value) for value in workspace.get("spaces", ()))
+        identity = str(uuid.UUID(workspace["volume_identity"])) if workspace else None
+    except (ValueError, TypeError, AttributeError):
+        raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "INVALID_WORKSPACE_TARGET") from None
+    return DshInstanceSettings(
+        **{key: entry[key] for key in fields}, allowed_principals=grants, workspace_spaces=spaces,
+        workspace_daemon_id=workspace.get("daemon_id"), workspace_volume_identity=identity,
+    )
 
 
 def _env_opencode_instances() -> tuple[OpenCodeInstanceSettings, ...]:
@@ -126,7 +214,7 @@ def _env_opencode_instances() -> tuple[OpenCodeInstanceSettings, ...]:
         raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "EXPECTED_LIST")
 
     required = {"instance_id", "deployment", "base_url", "workspace", "password_env"}
-    structured = {"allowed_principals", "use_instance_tool_permissions", "repair_repository"}
+    structured = {"allowed_principals", "use_instance_tool_permissions", "repair_repository", "workspace_spaces"}
     optional = {"username", "provider_id", "model_id", "agent"} | structured
     instances = {}
     for entry in entries:
@@ -177,21 +265,14 @@ def _env_opencode_instances() -> tuple[OpenCodeInstanceSettings, ...]:
         username = entry.get("username", "opencode")
         if not password.strip() or ":" in username:
             raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "INVALID_HTTP_CREDENTIALS")
-        grants = entry.get("allowed_principals", [])
-        allowed_principals: set[tuple[str, uuid.UUID]] = set()
+        allowed_principals = _instance_principals(entry.get("allowed_principals", []), name)
+        spaces = entry.get("workspace_spaces", [])
         try:
-            if not isinstance(grants, list):
+            if not isinstance(spaces, list):
                 raise ValueError
-            for grant in grants:
-                if (
-                    not isinstance(grant, dict)
-                    or grant.keys() != {"tenant_id", "user_id"}
-                    or any(not isinstance(value, str) or not value.strip() for value in grant.values())
-                ):
-                    raise ValueError
-                allowed_principals.add((grant["tenant_id"], uuid.UUID(grant["user_id"])))
-        except ValueError:
-            raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "INVALID_ALLOWED_PRINCIPALS") from None
+            workspace_spaces = frozenset(uuid.UUID(value) for value in spaces)
+        except (ValueError, TypeError, AttributeError):
+            raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "INVALID_WORKSPACE_TARGET") from None
         use_instance_tool_permissions = entry.get("use_instance_tool_permissions", False)
         if not isinstance(use_instance_tool_permissions, bool):
             raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "INVALID_TOOL_PERMISSIONS_MODE")
@@ -205,9 +286,10 @@ def _env_opencode_instances() -> tuple[OpenCodeInstanceSettings, ...]:
             instance_id=instance_id, deployment=deployment, base_url=base_url, workspace=workspace,
             password=password, username=username, provider_id=entry.get("provider_id"),
             model_id=entry.get("model_id"), agent=entry.get("agent"),
-            allowed_principals=frozenset(allowed_principals),
+            allowed_principals=allowed_principals,
             use_instance_tool_permissions=use_instance_tool_permissions,
             repair_repository=repair_repository,
+            workspace_spaces=workspace_spaces,
         )
     return tuple(instances.values())
 
@@ -928,6 +1010,7 @@ class Settings:
     recovery_shutdown_grace_seconds: float = 5.0
     reconciliation_max_concurrency: int = 4
     opencode_instances: tuple[OpenCodeInstanceSettings, ...] = ()
+    dsh_instance: DshInstanceSettings | None = None
 
     @classmethod
     def load(cls) -> "Settings":
@@ -1405,6 +1488,11 @@ class Settings:
                 except ValueError:
                     raise SettingsValidationError(STARTUP_CONFIGURATION_ERROR, "LOCAL_AGENT_QUALITY_EVALUATION_PROJECT_ID", "invalid_uuid") from None
 
+        opencode_instances = _env_opencode_instances()
+        dsh_instance = _env_dsh_instance()
+        if dsh_instance is not None and any(instance.instance_id == dsh_instance.instance_id for instance in opencode_instances):
+            raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, "LOCAL_AGENT_DSH_INSTANCE", "DUPLICATE_INSTANCE_ID")
+
         return cls(
             project_root=project_root,
             environment_profile=environment_profile,
@@ -1692,5 +1780,6 @@ class Settings:
             reconciliation_max_concurrency=_env_strict_int(
                 "LOCAL_AGENT_RECONCILIATION_MAX_CONCURRENCY", 4, minimum=1, maximum=100
             ),
-            opencode_instances=_env_opencode_instances(),
+            opencode_instances=opencode_instances,
+            dsh_instance=dsh_instance,
         )

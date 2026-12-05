@@ -39,8 +39,8 @@ def _agent_tasks(spaces):
     status = case(
         (External.terminal_status.is_not(None), External.terminal_status),
         (terminal["status"].astext.is_not(None), terminal["status"].astext),
-        (func.coalesce(External.cancel_reason, Control.cancel_reason).is_not(None), "CANCELLING"),
         (External.observation_state == "UNKNOWN", "UNKNOWN"),
+        (func.coalesce(External.cancel_reason, Control.cancel_reason).is_not(None), "CANCELLING"),
         (External.observation_state == "CREATED", "PENDING"),
         (Execution.manual_required.is_(True), "PAUSED"),
         (Control.state == "CLOSED", "UNKNOWN"),
@@ -66,10 +66,15 @@ def _agent_tasks(spaces):
     )).outerjoin(External, and_(
         External.run_id == Agent.run_id, External.tenant_id == Agent.tenant_id,
         External.user_id == cast(Agent.owner_user_id, External.user_id.type),
+        External.runtime_kind == config["runtime_kind"].astext,
+        External.instance_id == func.coalesce(config["runtime_target_id"].astext, config["runtime_instance_id"].astext),
+        External.agent_id == config["agent_id"].astext, External.agent_version == config["agent_version"].astext,
+        External.session_id == Agent.run_id,
+        func.coalesce(config["runtime_execution_digest"].astext, External.target_digest) == External.target_digest,
     )).outerjoin(Control, Control.run_id == Agent.run_id).outerjoin(Execution, Execution.run_id == Agent.run_id).outerjoin(Journal, and_(
         Journal.run_id == Agent.run_id, Journal.sequence == Control.terminal_sequence, Journal.event_type == _TERMINAL_EVENT,
     )).where(
-        ((config["runtime_kind"].astext == "OPENCODE") & External.run_id.is_not(None))
+        (config["runtime_kind"].astext.in_(("OPENCODE", "DSH")) & External.run_id.is_not(None))
         | ((config["runtime_kind"].astext == "NATIVE") & (Control.fencing_token > 0) & started.is_not(None)),
     )
 
@@ -88,7 +93,8 @@ def _workflow_tasks(spaces):
         spaces.c.id.label("space_id"), spaces.c.name.label("space_name"), spaces.c.role,
         Workflow.owner_user_id, func.coalesce(Version.definition_snapshot["name"].astext, Workflow.workflow_id).label("title"),
         Workflow.workflow_id.label("definition_id"), Workflow.workflow_version.label("version"),
-        literal("OPENCODE → NATIVE").label("runtime_kind"),
+        case((Version.definition_snapshot["definition"]["tasks"][0]["runtime_kind"].astext == "DSH",
+              "DSH → NATIVE"), else_="OPENCODE → NATIVE").label("runtime_kind"),
         Workflow.status.label("source_status"),
         case((_awaiting_owner(), "AWAITING_OWNER"), else_=Workflow.status).label("status"),
         Workflow.created_at, Workflow.updated_at, started.label("started_at"),
@@ -105,7 +111,10 @@ def _summary(row, principal):
     owner = result["owner_user_id"] == principal.user_id
     role = result.pop("role")
     kind = result["task_kind"]
-    result["can_cancel"] = owner and result["status"] not in TERMINAL | {"CANCELLING"}
+    result["can_cancel"] = (
+        owner and result["status"] not in TERMINAL | {"CANCELLING"}
+        and (result["runtime_kind"], result["status"]) != ("DSH", "UNKNOWN")
+    )
     result["can_resume"] = owner and kind == "WORKFLOW" and result["status"] in {"PAUSED", "PENDING", "AWAITING_OWNER"}
     result["can_approve"] = kind == "WORKFLOW" and role in {"OWNER", "ADMIN"} and result["status"] == "WAITING_APPROVAL"
     return result
@@ -154,6 +163,10 @@ async def task_detail(database, application, workflow, authorization, principal,
             configuration_revision=(config.get("agent_config") or {}).get("revision"),
             runtime_instance_id=config.get("runtime_instance_id"), input_digest=config.get("input_digest"),
         )
+        if task["runtime_kind"] == "DSH":
+            external = await session.get(External, task_id)
+            task["resource_status"] = (external.dsh_resource or {}).get("state")
+            task["cancel_reason"] = external.cancel_reason
     task["result"] = await run_result(database, application, task_id, kind=task["runtime_kind"])
     return task
 

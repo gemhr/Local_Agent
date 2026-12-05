@@ -202,7 +202,7 @@ class WorkflowTask:
             not isinstance(self.agent_version, str) or not _SAFE_VERSION.fullmatch(self.agent_version)
         ):
             raise ValueError("agent_version 必须是安全版本")
-        if self.runtime_kind not in (None, "OPENCODE", "NATIVE", "REPLAY"):
+        if self.runtime_kind not in (None, "OPENCODE", "DSH", "NATIVE", "REPLAY"):
             raise ValueError("runtime_kind 无效")
         if self.runtime_instance_id is not None and (
             not isinstance(self.runtime_instance_id, str) or not _SAFE_INSTANCE_ID.fullmatch(self.runtime_instance_id)
@@ -263,12 +263,16 @@ class WorkflowDefinition:
             else:
                 if self.synthesis_required or len(self.tasks) != 2:
                     raise ValueError("串行 Workflow 必须有两个步骤")
-                if tuple(task.runtime_kind for task in self.tasks) != ("OPENCODE", "NATIVE"):
-                    raise ValueError("串行 Workflow 当前仅支持 OpenCode → Native")
+                kinds = tuple(task.runtime_kind for task in self.tasks)
+                if kinds != ("OPENCODE", "NATIVE") and (
+                    kinds != ("DSH", "NATIVE") or self.result_binding != "ci-artifact.v1"
+                    or self.approval_phase != AFTER_STEP_OUTPUT
+                ):
+                    raise ValueError("串行 Workflow Runtime 组合无效")
             for task in self.tasks:
                 if task.agent_version is None or task.input_type != "text":
                     raise ValueError("串行 Workflow 必须固定 Agent 版本和文本输入")
-                if (task.runtime_instance_id is not None) != (task.runtime_kind == "OPENCODE"):
+                if (task.runtime_instance_id is not None) != (task.runtime_kind in {"OPENCODE", "DSH"}):
                     raise ValueError("串行 Workflow 实例绑定与 Runtime 类型不匹配")
             return
         if self.execution_mode != "DELEGATION" or any(

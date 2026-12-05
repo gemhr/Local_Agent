@@ -2,9 +2,10 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, Response
 
 from core.workspace.contracts import AgentConfig, AgentTask, AgentUpdate, TaskLaunch, WorkflowCopy, WorkflowEdit, WorkflowPublish
+from core.workspace.contracts import RuntimeBind, RuntimeEdit
 from core.workspace.http import Actor
 
 router = APIRouter(prefix="/spaces/{space_id}", tags=["workspace execution"])
@@ -18,6 +19,38 @@ async def execution_catalog(space_id: UUID, principal: Actor, request: Request):
 @router.get("/runtime-instances")
 async def runtime_instances(space_id: UUID, principal: Actor, request: Request):
     return await request.app.state.workspace_configuration.get_runtimes(principal, space_id)
+
+
+@router.get("/runtime-bindings")
+async def runtime_bindings(space_id: UUID, principal: Actor, request: Request):
+    return await request.app.state.workspace_configuration.runtime_bindings.list(principal, space_id)
+
+
+@router.post("/runtime-bindings", status_code=201)
+async def bind_runtime(space_id: UUID, payload: RuntimeBind, principal: Actor, request: Request):
+    return await request.app.state.workspace_configuration.runtime_bindings.mutate(
+        principal, space_id, payload=payload, operation="create",
+    )
+
+
+@router.put("/runtime-bindings/{binding_id}")
+async def update_runtime(space_id: UUID, binding_id: UUID, payload: RuntimeEdit, principal: Actor, request: Request):
+    return await request.app.state.workspace_configuration.runtime_bindings.mutate(
+        principal, space_id, binding_id=binding_id, payload=payload, operation="edit",
+    )
+
+
+@router.post("/runtime-bindings/{binding_id}/check")
+async def check_runtime(space_id: UUID, binding_id: UUID, principal: Actor, request: Request):
+    return await request.app.state.workspace_configuration.runtime_bindings.check(principal, space_id, binding_id)
+
+
+@router.delete("/runtime-bindings/{binding_id}", status_code=204)
+async def unbind_runtime(space_id: UUID, binding_id: UUID, principal: Actor, request: Request):
+    await request.app.state.workspace_configuration.runtime_bindings.mutate(
+        principal, space_id, binding_id=binding_id, operation="remove",
+    )
+    return Response(status_code=204)
 
 
 @router.get("/agents")

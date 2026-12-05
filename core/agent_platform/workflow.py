@@ -6,20 +6,24 @@ import asyncio
 import json
 import logging
 from dataclasses import asdict, replace
+from functools import partial
 from uuid import UUID
 
 from sqlalchemy import select
 
 from core.agent_platform.application import AgentApplicationError, ExecutionRequest
 from core.agent_platform import workflow_artifacts as artifacts
+from core.agent_platform import dsh_workflow_artifact as dsh_artifact
 from core.agent_platform import ci_repair_artifacts as repair
 from core.agent_platform.ci_status import AGENT_ID as CI_STATUS_AGENT
 from core.agent_platform.contracts import AFTER_STEP_OUTPUT, CI_REPAIR_BINDING, WorkflowDefinition, WorkflowTask
+from core.agent_platform.runtime_adapter import RuntimeAdapterError
 from core.auth import AuthorizationAction, AuthError, require_owned
 from core.chat_service import ChatRuntimeTransportError
 from core.ci_simulation import tlv_input
 from core.incidents.contracts import CIError
 from core.incidents.models import InvestigationRow
+from core.persistence.models import ExternalRunRow
 from core.persistence.repositories.workflows import TERMINAL
 from core.persistence.repositories.workflow_approvals import WorkflowApprovalError
 from core.runtime.cancellation import CancellationReason
@@ -27,6 +31,8 @@ from core.runtime.execution_aggregate import canonical_payload_digest
 from core.runtime.memory_scope import MemoryAccessContext
 from core.runtime.snapshot_serialization import canonical_json
 from core.workspace.service import WorkspaceService
+from core.workspace.service import WorkspaceError
+from core.workspace.runtime_bindings import WorkspaceRuntimeBindings
 
 
 logger = logging.getLogger(__name__)
@@ -72,7 +78,7 @@ class WorkflowService:
             raise WorkflowError("WORKFLOW_VERSION_MISMATCH")
         return self._resolve_definition(principal, definition)
 
-    def _resolve_definition(self, principal, definition, *, published=False):
+    def _resolve_definition(self, principal, definition, *, published=False, dsh_pin=None):
         ci_binding = definition.result_binding == artifacts.CI_ARTIFACT_BINDING
         repair_binding = definition.result_binding == CI_REPAIR_BINDING
         approval_steps = tuple(task.requires_approval for task in definition.tasks)
@@ -93,8 +99,14 @@ class WorkflowService:
         tasks = []
         for task in definition.tasks:
             # Native 的 JSON 由已验证的上游输入填充，静态文本只是定义的一部分。
-            pin = None if task.runtime_kind == "REPLAY" or ci_binding and task.runtime_kind == "NATIVE" else (
-                self._application.validate_workflow_step(self._request(task), principal))
+            if task.runtime_kind == "DSH":
+                if not published or not dsh_pin or dsh_pin.get("runtime_target_id") != task.runtime_instance_id:
+                    raise WorkflowError("WORKFLOW_DSH_BINDING_UNAVAILABLE", 422)
+                self._application.validate_agent_version(task.agent_id, task.agent_version)
+                pin = dsh_pin
+            else:
+                pin = None if task.runtime_kind == "REPLAY" or ci_binding and task.runtime_kind == "NATIVE" else (
+                    self._application.validate_workflow_step(self._request(task), principal))
             if published and task.runtime_kind == "OPENCODE":
                 purpose = "WORKFLOW_CI_REPAIR" if repair_binding else "WORKFLOW_CI_ARTIFACT" if ci_binding else "WORKFLOW_TEXT"
                 self._application.require_workspace_instance(task.runtime_instance_id, principal, purpose)
@@ -111,15 +123,16 @@ class WorkflowService:
         })
         return definition, digest, tuple(task["runtime_target"] for task in tasks)
 
-    def publication(self, principal, definition):
-        _, digest, targets = self._resolve_definition(principal, definition, published=True)
+    def publication(self, principal, definition, *, dsh_pin=None):
+        _, digest, targets = self._resolve_definition(principal, definition, published=True, dsh_pin=dsh_pin)
         if definition.result_binding == CI_REPAIR_BINDING:
             self._application.workflow_repair_repository(definition.tasks[1].runtime_instance_id, principal, targets[1])
-        elif definition.result_binding is not None:
+        elif definition.result_binding is not None and dsh_pin is None:
             self._application.workflow_artifact_workspace(definition.tasks[0].runtime_instance_id, principal, targets[0])
         snapshot = asdict(definition)
         snapshot["tasks"] = [{**asdict(task), "capabilities": sorted(task.capabilities)} for task in definition.tasks]
-        return digest, {"definition": snapshot, "runtime_targets": list(targets)}
+        return digest, {"definition": snapshot, "runtime_targets": list(targets),
+                        **({"dsh_binding": dsh_pin} if dsh_pin else {})}
 
     async def _resolve_published(self, principal, space_id, workflow_id, version):
         row = await self._repository.published_version(principal, space_id, workflow_id, version)
@@ -136,7 +149,8 @@ class WorkflowService:
             raise WorkflowError("WORKFLOW_DEFINITION_DRIFT")
         if definition.execution_mode != "SERIAL":
             raise WorkflowError("WORKFLOW_DEFINITION_DRIFT")
-        exact, digest, targets = self._resolve_definition(principal, definition, published=True)
+        exact, digest, targets = self._resolve_definition(principal, definition, published=True,
+                                                           dsh_pin=saved.get("dsh_binding"))
         if digest != row.definition_digest or list(targets) != saved.get("runtime_targets"):
             raise WorkflowError("WORKFLOW_DEFINITION_DRIFT")
         return exact, digest, targets
@@ -182,7 +196,10 @@ class WorkflowService:
                 except artifacts.WorkflowArtifactError as exc:
                     raise WorkflowError(exc.code) from None
             elif handoff_input is not None:
-                self._application.workflow_artifact_workspace(definition.tasks[0].runtime_instance_id, principal, targets[0])
+                if definition.tasks[0].runtime_kind == "DSH":
+                    await self._dsh_binding(principal, space_id, targets[0])
+                else:
+                    self._application.workflow_artifact_workspace(definition.tasks[0].runtime_instance_id, principal, targets[0])
                 try:
                     await self._ci_status.workflow_route(principal, handoff_input)
                 except CIError as exc:
@@ -263,6 +280,62 @@ class WorkflowService:
         await self._authz.require_current_human(principal)
         await self._authz.authorize(principal, "WORKFLOW_RUN", run_id, action, share_workspace_read=share_workspace_read)
 
+    async def _dsh_binding(self, principal, space_id, pin):
+        bindings = WorkspaceRuntimeBindings(self._repository.database, self._application)
+        try:
+            async with self._repository.database.transaction() as session:
+                await WorkspaceService.require_write_access_in_session(session, principal, space_id)
+                fresh = await bindings.freeze_dsh_workflow(session, principal, space_id, pin["runtime_instance_id"])
+                if fresh != pin:
+                    raise WorkflowError("WORKSPACE_RUNTIME_DRIFT")
+                return (self._application.workspace_targets(principal, space_id)[pin["runtime_target_id"]], bindings)
+        except WorkspaceError as exc:
+            raise WorkflowError(exc.code, exc.status_code) from None
+
+    async def _run_dsh_producer(self, principal, run, step, request, access, pin):
+        adapter, bindings = await self._dsh_binding(principal, run.space_id, pin)
+        guard = partial(bindings.require_dispatch, principal=principal, space_id=run.space_id, snapshot=pin)
+        async with adapter.workflow_volume(step.platform_run_id):
+            await dsh_artifact.read_volume(adapter, run, step, pin, absent=True)
+            await self._application.execute(
+                replace(request, run_id=step.platform_run_id), memory_access_context=access,
+                retrieval_cache_authz_domain=principal.authz_domain_id, require_new_run=True,
+                workflow_dispatch_token=step.dispatch_token, before_dispatch=guard,
+                workspace_volume_generation=pin["runtime_environment"]["volume_generation"],
+            )
+            evidence = await self._repository.evidence(step)
+            if evidence.result_ref is None:
+                return evidence
+            try:
+                await self._authz.authorize(principal, "RUN", step.platform_run_id, AuthorizationAction.READ)
+                async with self._repository.database.session() as session:
+                    external = await session.get(ExternalRunRow, step.platform_run_id)
+                image, _, daemon = adapter.workflow_volume_target()
+                resource = external.dsh_resource if external is not None else {}
+                if (artifacts.dsh_turn_ref(external) != evidence.result_ref
+                        or external.target_digest != pin["runtime_execution_digest"]
+                        or resource.get("image") != image or resource.get("daemon_id") != daemon
+                        or resource.get("state") != "REMOVED"):
+                    raise artifacts.WorkflowArtifactError("WORKFLOW_ARTIFACT_BINDING_INVALID")
+                raw = await dsh_artifact.read_volume(adapter, run, step, pin)
+                output = external.dsh_confirmed_result["body"]
+                source = dsh_artifact.source_path(run.workflow_run_id)
+                directory = await asyncio.to_thread(dsh_artifact.freeze, run, raw, output, source)
+                artifact_ref, query = await asyncio.to_thread(
+                    artifacts.validate_output, dsh_artifact.frozen_root(), run, step,
+                    output, expected_output_path=source, directory=directory,
+                )
+                await self._ci_status.workflow_route(principal, query)
+                return replace(evidence, artifact_directory=directory, next_input=artifacts.freeze_native_input(query),
+                               artifact_ref={**artifact_ref, "artifact_id": f"{run.workflow_run_id}:ci-execution",
+                                             "source_path": source, "source_daemon": daemon,
+                                             "runtime_revision": pin["runtime_revision"],
+                                             "binding_id": pin["runtime_instance_id"],
+                                             "source_volume_generation": pin["runtime_environment"]["volume_generation"],
+                                             "space_id": str(run.space_id)})
+            except (artifacts.WorkflowArtifactError, RuntimeAdapterError, AuthError, CIError) as exc:
+                return replace(evidence, validation_error=self._error_code(exc))
+
     async def _view(self, run_id):
         run, steps, approval = await self._repository.snapshot(run_id)
         current = steps[run.current_step]
@@ -308,6 +381,8 @@ class WorkflowService:
                 "runtime_observation": evidence.observation if step.position == current.position and step.platform_run_id else None,
                 "reason": step.reason or (evidence.reason if step.position == current.position else None),
                 "result_available": step.result_ref is not None,
+                **({"runtime_evidence": step.result_ref}
+                   if step.runtime_kind == "DSH" and step.result_ref is not None else {}),
                 **({"artifact_ref": {key: step.artifact_ref[key] for key in (
                     "workflow_run_id", "step_id", "attempt", "producer_run_id", "runtime_instance_id",
                     "relative_path", "size", "sha256",
@@ -369,6 +444,7 @@ class WorkflowService:
             workspace = None
             prepare_artifact = None
             bind_investigation = None
+            dsh_pin = None
             try:
                 await self._authz.require_current_human(principal)
                 require_owned(principal, run.owner_user_id)
@@ -405,14 +481,18 @@ class WorkflowService:
                         repair.require_input(step.bound_input, (steps[0].result_ref or {}).get("repair_input_digest"))
                         request = replace(request, input=step.bound_input)
                 elif definition.result_binding is not None:
-                    workspace = self._application.workflow_artifact_workspace(
+                    dsh_pin = runtime_targets[0] if definition.tasks[0].runtime_kind == "DSH" else None
+                    workspace = dsh_artifact.frozen_root() if dsh_pin else self._application.workflow_artifact_workspace(
                         definition.tasks[0].runtime_instance_id, principal, runtime_targets[0],
                     )
                     if step.position == 0:
-                        request = replace(request, input=artifacts.producer_input(request.input, run))
+                        if dsh_pin:
+                            request = replace(request, input=dsh_artifact.producer_input(request.input, run_id))
+                        else:
+                            request = replace(request, input=artifacts.producer_input(request.input, run))
 
-                        def prepare_artifact(first, directory):
-                            return artifacts.prepare_output(workspace, run_id, first=first, expected_directory=directory)
+                            def prepare_artifact(first, directory):
+                                return artifacts.prepare_output(workspace, run_id, first=first, expected_directory=directory)
                     else:
                         if step.bound_input is None:
                             raise WorkflowError("WORKFLOW_BOUND_INPUT_INVALID")
@@ -432,7 +512,9 @@ class WorkflowService:
             try:
                 prepared = await self._repository.prepare(
                     run_id, step.position, principal, access.conversation_id,
-                    definition_digest=digest, runtime_target_digest=runtime_targets[step.position],
+                    definition_digest=digest, runtime_target_digest=(
+                        dsh_pin["runtime_revision"] if dsh_pin and step.position == 0 else runtime_targets[step.position]
+                    ),
                     effective_input=request.input, prepare_artifact=prepare_artifact,
                     **({"bind_investigation": bind_investigation} if bind_investigation is not None else {}),
                 )
@@ -440,6 +522,7 @@ class WorkflowService:
                 await self._repository.pause(run_id, step.position, exc.code)
                 return
             error = None
+            produced = None
             if prepared is not None:
                 step = prepared
                 if not self._admitting():
@@ -448,19 +531,23 @@ class WorkflowService:
                     await self._authz.require_current_human(principal)
                     await self._authz.authorize(principal, "RUN", step.platform_run_id, AuthorizationAction.PROCESS)
                     route = None
-                    if workspace is not None:
+                    if workspace is not None and not (dsh_pin and step.position == 0):
                         if step.position == 0:
                             artifacts.prepare_output(workspace, run_id, first=False, expected_directory=step.artifact_directory)
                         else:
                             route = await self._ci_status.workflow_route(principal, json.loads(request.input))
                             artifacts.verify_frozen_input(workspace, run, steps[0], request.input)
-                    await self._application.execute(
-                        replace(request, run_id=step.platform_run_id), memory_access_context=access,
-                        retrieval_cache_authz_domain=principal.authz_domain_id, require_new_run=True,
-                        workflow_dispatch_token=step.dispatch_token,
-                        **({"adaptive_route": route} if route is not None else {}),
-                    )
-                except (AgentApplicationError, AuthError, ChatRuntimeTransportError, CIError, artifacts.WorkflowArtifactError) as exc:
+                    if dsh_pin and step.position == 0:
+                        produced = await self._run_dsh_producer(principal, run, step, request, access, dsh_pin)
+                    else:
+                        await self._application.execute(
+                            replace(request, run_id=step.platform_run_id), memory_access_context=access,
+                            retrieval_cache_authz_domain=principal.authz_domain_id, require_new_run=True,
+                            workflow_dispatch_token=step.dispatch_token,
+                            **({"adaptive_route": route} if route is not None else {}),
+                        )
+                except (AgentApplicationError, AuthError, ChatRuntimeTransportError, CIError, artifacts.WorkflowArtifactError,
+                        RuntimeAdapterError, WorkflowError) as exc:
                     error = self._error_code(exc)
             elif step.platform_run_id is None:
                 # 另一个事务可能刚完成预留，使用新快照进行观察。
@@ -471,7 +558,7 @@ class WorkflowService:
                 if step.platform_run_id is None:
                     return
 
-            evidence = await self._repository.evidence(step)
+            evidence = produced if produced is not None else await self._repository.evidence(step)
             if (prepared is None and step.runtime_kind == "OPENCODE" and evidence.observation in {"ACTIVE", "UNKNOWN"}
                     and self._admitting() and self._run_registry.get(step.platform_run_id) is None):
                 await self._application.read_external_result(step.platform_run_id, mark_unknown=False)
@@ -481,7 +568,11 @@ class WorkflowService:
                     evidence = await self._repair_output(principal, run, step, evidence)
                 elif workspace is not None and evidence.runtime_status == "SUCCEEDED" and evidence.result_ref:
                     if step.position == 0:
-                        evidence = await self._validate_ci_output(principal, run, step, evidence, workspace)
+                        if dsh_pin:
+                            if produced is None:
+                                evidence = replace(evidence, validation_error="WORKFLOW_DSH_EXPORT_NOT_CONFIRMED")
+                        else:
+                            evidence = await self._validate_ci_output(principal, run, step, evidence, workspace)
                     else:
                         try:
                             artifacts.verify_native_output(step.bound_input, evidence.native_output)
@@ -496,7 +587,7 @@ class WorkflowService:
 
     @staticmethod
     def _error_code(exc):
-        return exc.code if isinstance(exc, (AuthError, CIError, artifacts.WorkflowArtifactError)) else exc.error_code
+        return exc.code if isinstance(exc, (AuthError, CIError, WorkflowError, artifacts.WorkflowArtifactError)) else exc.error_code
 
     async def _repair_output(self, principal, run, step, evidence):
         try:

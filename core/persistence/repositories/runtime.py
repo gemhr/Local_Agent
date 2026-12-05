@@ -101,13 +101,18 @@ async def workflow_claim_allowed(
         and canonical_payload_digest(request.input) == step.input_digest
         and request.runtime_instance_id == step.runtime_instance_id
         and runtime_target_digest == step.runtime_target_digest
-        and (runtime_kind != "OPENCODE" or runtime_target_digest is not None)
+        and (runtime_kind not in {"OPENCODE", "DSH"} or runtime_target_digest is not None)
         and access is not None and access.principal_kind == "HUMAN"
         and access.tenant_id == run.tenant_id and access.user_id == str(run.owner_user_id)
         and access.agent_id == request.agent_id
         and access.session_id == request.session_id == f"{run.workflow_run_id}:{step.step_id}"
     )
     if not matches:
+        return False
+    if runtime_kind == "DSH" and (
+        run.space_id is None or run.repair_baseline is not None or step.position != 0
+        or run.cancel_requested or run.status != "RUNNING" or run.current_step != step.position
+    ):
         return False
     if run.space_id is not None and not already_admitted:
         user = await session.get(UserRow, run.owner_user_id)

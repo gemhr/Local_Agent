@@ -1,12 +1,12 @@
 # Runtime Error Code Catalog
 
-## OpenCode 执行
+## 外部 Runtime 执行
 
 | 安全错误码 | HTTP | 触发条件 |
 | --- | --- | --- |
 | `RUNTIME_INSTANCE_UNAVAILABLE` | 422 | 实例未登记或 Agent 入口无此实例选择能力。 |
 | `AUTHORIZATION_FORBIDDEN` | 403 | 通过 Run 授权的调用者未获所选实例的使用权。 |
-| `RUN_ALREADY_ACCEPTED` | 409 | v1 或外部同步入口的新执行使用了已被 Native、OpenCode 或后台任务占用的 Run ID。 |
+| `RUN_ALREADY_ACCEPTED` | 409 | v1 或外部同步入口使用了已接纳的 Run ID。 |
 | `RUNTIME_RESULT_NOT_FOUND` | 404 | 已获 Run READ 权限但该 Run 没有外部执行映射。 |
 | `OPENCODE_AUTH_FAILED` | 503 | CLI Server 拒绝 HTTP 认证。 |
 | `OPENCODE_CONNECTION_FAILED` | 503 | 无法连接实例，或 Session 创建阶段发生传输错误。 |
@@ -15,6 +15,13 @@
 | `OPENCODE_PROMPT_REJECTED` | 502 | 实例通过 HTTP 明确拒绝 Prompt。 |
 | `OPENCODE_TASK_FAILED` | 200，状态 `FAILED` | 已完成且身份匹配的助手消息包含明确错误或异常结束原因。 |
 | `OPENCODE_RESULT_UNKNOWN` | 同步 502，后台或重读为安全错误码 | 暂时无法确认外部最终状态或读取确认过的结果。后台用 `run.observation_lost` 结束本次订阅。 |
+| `DSH_INSTALLATION_UNAVAILABLE` | 同步 503，后台为持久失败 | 配套 SDK 或 Runtime 缺失、包版本不符或可执行文件摘要不符。 |
+| `DSH_STARTUP_FAILED` | 同步 503，后台启动后失败 | 受信凭据、镜像、工作卷、宿主或初始化不可用。已接纳时记入失败终态。 |
+| `DSH_TURN_FAILED` | 200，状态 `FAILED` | 已绑定 Turn 明确以 `error`、`blocked` 或 `max-tokens` 结束。 |
+| `DSH_RESULT_UNKNOWN` | 同步 502，后台为 `run.observation_lost` | 派发后缺失回执、身份、稳定终态或可交付正文。保留原 Run 并禁止重派。 |
+| `DSH_RESOURCE_CLEANUP_PENDING` | 503 | 本数据库有旧 DSH 容器未确认回收，暂不接纳新 DSH 执行。 |
+| `DSH_OWNER_UNAVAILABLE` | 初始化失败或 503 | 当前宿主未取得或无法确认数据库的独占 DSH 执行权。 |
+| `DSH_CAPABILITY_UNAVAILABLE` | 422 | 已声明的 Agent 必需能力超出当前 DSH Profile，未派发。 |
 | `DEADLINE_EXCEEDED` | 200，状态 `FAILED` | 跑到截止时间且确认 Prompt 尚未派发，或匹配的助手消息已中止。 |
 | `RUN_CANCELLED` | 200，状态 `CANCELLED` | 在取消意图下确认 Prompt 尚未派发，或匹配的助手消息已中止。 |
 
@@ -36,6 +43,7 @@
 | `WORKFLOW_ARTIFACT_PATH_INVALID` / `WORKFLOW_ARTIFACT_FILE_INVALID` | `FAILED` / `PAUSED` | 产物路径、文件类型、大小或本机目录边界不合法。 |
 | `WORKFLOW_ARTIFACT_PREEXISTS` / `WORKFLOW_ARTIFACT_UNAVAILABLE` | `PAUSED` | 专属目录或目标文件在首发前已存在，或运行时缺少文件读取证据。 |
 | `WORKFLOW_ARTIFACT_CHANGED` / `WORKFLOW_ARTIFACT_BINDING_INVALID` / `WORKFLOW_BOUND_INPUT_INVALID` | `PAUSED` | 派发前复核无法证明原文件、产物引用或冻结输入一致。首次收件发现产物变化时步骤失败。 |
+| `WORKFLOW_DSH_BINDING_UNAVAILABLE` / `WORKFLOW_DSH_EXPORT_NOT_CONFIRMED` | 422 / `FAILED` | DSH 模板缺少当前受信绑定或冻结目录，或者原生产周期没有可信导出。 |
 | `WORKFLOW_VALIDATION_REQUIRED` / `WORKFLOW_NATIVE_OUTPUT_INVALID` | `PAUSED` / `FAILED` | 第一步缺少持久准出证据，或 Native 交付结构或业务标识与冻结输入不一致。 |
 | `WORKFLOW_APPROVAL_NOT_FOUND` | 404 | 审批 ID 不属于指定 Workflow。 |
 | `WORKFLOW_APPROVAL_BINDING_MISMATCH` | 409 / `PAUSED` | 审批摘要断言与原决定不符，或原绑定与持久步骤内容不一致。 |

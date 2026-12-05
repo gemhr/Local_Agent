@@ -159,7 +159,7 @@ Production 安全不变量（SERVER role）：backend 为 remote/hybrid 时 endp
 
 `COORDINATED` 是默认 Native Runtime。聊天 endpoint 通过 `CoordinatedRuntimeFactory` 创建原生 Run Scope。
 
-服务端可通过 `LOCAL_AGENT_OPENCODE_INSTANCES` 登记 OpenCode CLI 1.18.26 实例。省略该变量或设置为 `[]` 时仅启用 Native。以下是 JSON 配置示例。
+服务端可通过 `LOCAL_AGENT_OPENCODE_INSTANCES` 登记 OpenCode CLI 1.18.26 实例。省略该变量或设置为 `[]` 时禁用 OpenCode。以下是 JSON 配置示例。
 
 ```json
 [
@@ -198,6 +198,40 @@ Production 安全不变量（SERVER role）：backend 为 remote/hybrid 时 endp
 - `ci_repair_review@1` 绑定专用实例 `ci-repair`，需先升级到 `0052_ci_repair_workflow`。该 LOCAL 实例需要显式 `allowed_principals`、`use_instance_tool_permissions=true` 及 `repair_repository`。后者是 AgentCore 可读的独立本地 Git 仓库绝对路径，`workspace` 是 OpenCode 端与它对应的固定目录。容器部署可将同一仓库挂载到远端固定路径，例如 `/workspace`。两个路径都参与实例目标固定。
 - 修复仓库应使用 `core/ci_simulation/fixtures/tlv_input/` 下的三份原始 JSON 文件初始化，按原字节提交单个初始 Git 版本，禁用换行转换，保持索引干净、无远端。每个仓库根仅接纳一个修复任务。部署时将根目录和 `.git` 设为只读，单独授予 `cases/tlv-report.json` 的写权限，OpenCode 权限只允许读取接口与目标脚本及编辑目标脚本。运行时目录和持久产物在服务端独立复核。
 - 运行 OpenCode 的环境须安装 Git。适配器在修复 Prompt 派发前向 OpenCode 核对 `/path` 的 `directory` 和 `worktree`，两者均应匹配冻结的 `workspace`。部署时默认拒绝工具，在所选 Agent 的权限中仅放行上述文件。可读写权限以该 Agent 的有效规则及操作系统权限为准。
+
+### DeepSeek Harness 受信实例
+
+`LOCAL_AGENT_DSH_INSTANCE` 省略时禁用 DSH。配置为单个 JSON 对象，字段如下。
+
+| 字段 | 要求 |
+| --- | --- |
+| `instance_id` | 实例 ID，遵循上文格式，不能与 Native 保留名或 OpenCode 实例冲突。 |
+| `image_id` | 同一受信本地 Docker daemon 上构建并批准的 `sha256:<64 位小写十六进制>` 镜像 ID。 |
+| `workspace_volume` | 以 `localagent-dsh-` 开头的既有 Docker 命名卷。要求默认 `local` 驱动且无绑定或远程卷选项。卷内仅放合成任务文件，并预建 UID 10001 可写的 `out` 目录。 |
+| `credential_env` | `DEEPSEEK_API_KEY` 或指向 DeepSeek 官方服务的 `LOCAL_AGENT_REMOTE_API_KEY`。 |
+| `allowed_principals` | 非空实例白名单。所有成员须属于同一租户，按认证后的 `tenant_id` 和 UUID `user_id` 精确匹配。混合租户返回 `SETTINGS_VALIDATION_ERROR`，原因为 `MULTIPLE_WORKSPACE_TENANTS`。 |
+
+服务端从白名单确定批准卷的唯一租户，并将其纳入受信目标摘要。同租户的多名授权成员可以共享该卷。部署者须确保不同部署对同一卷使用相同的租户归属。独立容器共享同一实例的工作卷，当前未提供通用多 Space 或每 Run 文件隔离。
+
+从官方 PyPI 获取并核对 `deepseek-harness-sdk==0.2.2rc2` 和 `deepseek-harness-runtime-bin==0.2.2rc2` 的 Linux amd64 wheel。将两份 wheel 放入独立的构建目录，构建受信镜像。
+
+```powershell
+docker build --platform linux/amd64 --build-context "wheels=<verified-wheel-directory>" -t localagent-dsh:0.2.2rc2 core/agent_platform/dsh_host
+docker image inspect localagent-dsh:0.2.2rc2 --format '{{.Id}}'
+uv run --no-sync python -m alembic upgrade head
+```
+
+执行宿主要求 Linux amd64、Landlock ABI 3 或更高版本。本机 Windows 使用 Docker Desktop Linux engine。服务端在 Linux 使用本地 Docker socket。Windows 原生 DSH 和 Windows 文件共享 bind mount 缺少本配置所需的已验证读写边界。AgentCore 自身的 `dsh` extra 用于独立 SDK 验证，默认安装不包含 SDK。
+
+已授权调用者可为 `core_router` 在 `POST /api/runtime/execute` 或 `POST /api/v1/chat` 选择该固定实例。DSH 固定 `deepseek-official/deepseek-flash`、完整 `sdk` Profile 的文件工具 overlay、独立 Home 及单请求 `max_tokens=2048`。启动上限 30 秒，整次执行 Deadline 默认及最大为 120 秒，并复用 `LOCAL_AGENT_MAX_ACTIVE_RUNS`。平台累计 Usage 为 unavailable。Workspace 单 Agent 任务也可使用已获授权并已启用的 DSH 绑定。串行 Workflow 中只开放 `dsh_ci_artifact_review` 的 DSH 生产步骤。Native 专属业务及评测入口继续沿各自合同。
+
+启用 DSH 需要数据库迁移 `0054_dsh_container_resources` 和包含受控 shutdown 接线的固定 SDK Host 镜像。一个 PostgreSQL 数据库只允许一个启用 DSH 的 AgentCore 执行宿主；宿主启动取得数据库 advisory lock 后，才核查本库保存的容器引用。已有配置的 JSON 结构和批准工作卷不变。部署迁移到另一 Docker daemon 时，旧资源不会被视为已清理。
+
+执行期限覆盖启动、握手、Session 绑定、Run 锁等待、派发、回执落库、事件读取、`session/wait` 和正常 Host 退出。首次 IPC 写入前同步核对当前时间和已知取消信号。未写入即可确认的截止失败保留原 Run，并按 `DEADLINE_EXCEEDED` 结束。可能已写入且缺少可信终态时保留 `UNKNOWN`。清理使用独立预算。
+
+已授权结果读取在 DSH 分支返回业务观察状态及独立的资源观察、安全取消原因和 SDK shutdown 确认状态。创建开始后若缺少核实的容器 ID，空查询仍保留未确认状态，拒绝新增 DSH 执行。恢复原 daemon 连通性后，可通过原 Run 取消入口（未提交终态的 Run）或本部署应用重启复核资源。若仍缺乏创建收口证据，由部署运维在原 daemon 核实原创建请求和精确资源身份，保留记录直至获得可靠证据。已确认结果仍可授权读取。
+
+DSH 受信 Profile 支持文本、受限文件读写、已提交消息和工具活动、平台取消及容器停止、平台确认结果回读与确定性结构化校验。事件流以消息为单位。用途、租户和用户授权保持独立。Agent 必需能力超出已声明集合、或需要 Native 累计预算/Attempt/评测合同的任务，在真正派发前拒绝。历史 Session 继续执行、即时工具审批桥、独立 Provider 取消确认及完整 Usage 计量当前未开放。
 
 ## Role Boundary
 
@@ -575,3 +609,14 @@ HUMAN 通过原 `/api/ci/scenarios/{instance_id}/executions`，按服务端返�
 `supporting_evidence` 须包含支持该覆盖判断的要求与历史步骤来源，并满足新参考预先规定的支持组合；`counter_evidence` 表达反驳或限制性资料，不能替代必需的支持引用。一个历史用例既支持“部分覆盖”又反驳“完整覆盖”时，可按两种角色分别引用，二者仍须各自证明来源身份、版本、chunk、digest 和真实获取方式。错误/越域引用、缺条件、无依据多余建议和将在线重配伪装成 DAAS_CASE 继续失败。新参考没有按原模型B输出移动证据角色要求。
 
 新评价器对已认证且可评分的 1/PASS 和 0/FAIL 都提供 applicability=APPLICABLE；拒收、缺失必要证据或GT保持 MISSING_EVIDENCE 与 null/INCONCLUSIVE。原拒绝回执 schema/Decision 内核/覆盖要求/模式比较不变。旧 evaluator/normalization/truth.v1 和原批次保留原行为，不自动复评。
+### Workspace BYOR 受信目标
+
+`LOCAL_AGENT_DSH_INSTANCE` 可增加 `workspace` 对象。已有固定直接执行的配置继续有效。没有 `workspace` 的 DSH 实例只沿原入口执行。部署者明确填写 `spaces`（允许绑定的 Space UUID 列表）、`daemon_id`（固定本地 Docker daemon ID）、`volume_identity`（命名卷标签 `localagent.dsh.workspace-id` 的 UUID）。目标继续从 `allowed_principals` 确定唯一租户及用户授权。相同物理卷跨部署的租户归属由部署者统一管理。
+
+OpenCode 现有受信实例可通过可选 `workspace_spaces` UUID 列表启用普通文本绑定。配置非空列表时，使用固定实例 ID 提交 Workspace 单 Agent 文本任务也必须位于批准的 Space。未配置列表的旧固定实例、原直接执行入口和 Workflow 用途沿用原授权合同。Native 直接使用内置实例。目标 URL、Docker、镜像、卷、Profile、Provider 和凭据均由部署配置持有。
+
+Workspace 从 `/api/v1/spaces/{space_id}/runtime-bindings` 读取批准目标与绑定并创建绑定。绑定详情同列表返回，修改用 `PUT /{binding_id}`，检查用 `POST /{binding_id}/check`，解除用 `DELETE /{binding_id}`。创建只接受 `target_id` 与 `name`，修改只接受 `name` 和 `enabled`。新绑定默认禁用，检查通过后方可启用。DSH 检查用无网络容器完成固定 SDK 握手，核对本地 daemon、Linux amd64 镜像、固定 Profile/Landlock、卷标签及配置凭据。检查结果没有模型推理证明。
+
+DSH Workspace 创建任务应使用绑定 ID 作为 `runtime_instance_id`，应用内部仍使用固定目标 ID。新任务冻结绑定、目标修订、实际执行摘要、能力、用途和检查对应卷代次。卷被替换、目标修订变化、授权撤销、禁用或解除都阻止未取得派发资格的任务。已派发 Run 沿原生命周期完成，历史 Run READ 独立于当前绑定。
+
+发布 `dsh_ci_artifact_review` 前设置 `LOCAL_AGENT_DSH_WORKFLOW_ARTIFACT_ROOT` 为 AgentCore 独占、已创建的本机绝对目录。保持该目录及文件身份供后续审批和 Resume 使用。发布配置沿现有 Workspace Workflow API 选择已启用的 DSH 绑定。启动仍由原任务 API 提供 CI 的 Incident ID 和 Execution ID。部署侧需在该批准卷的 `input/ci-execution.json` 放置对应的授权输入。产物源固定为 `out/<workflow_run_id>-ci-execution.json`，平台按既有 `workflow-runs/<workflow_run_id>/ci-execution.json` 冻结实际字节。

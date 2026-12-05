@@ -58,8 +58,9 @@ test-only AST Gate 只是全production Python surface的owner/sink oracle，不�
 
 | fact | authoritative_owner | readers | writers | persistence_location | lifecycle_scope | must_not_own |
 |---|---|---|---|---|---|---|
-| runtime selection | `server.py::lifespan()` 装配 NativeRuntimeAdapter 和可信 OpenCode 实例，HTTP 入口检查实例权限 | AgentApplicationService, ChatService | lifespan 装配一次 | 服务端实例配置、CoordinatedRuntimeFactory | APPLICATION_SCOPE | Runtime failure handler、Model router、HTTP retry |
-| external run identity / terminal | ExternalRunRepository，依据 OpenCode 关联结果 | AgentApplicationService、Run 结果查询、Client Feed | 受 Run 事务锁保护的接纳与终态写入 | `external_runtime_runs` | RUN_SCOPE | Native Journal、Plan、Snapshot、Model Attempt |
+| runtime selection | `server.py::lifespan()` 装配 Native Adapter 与受信 OpenCode、DSH 实例，HTTP 入口检查实例权限 | AgentApplicationService, ChatService | lifespan 装配一次 | 服务端实例配置、CoordinatedRuntimeFactory | APPLICATION_SCOPE | Runtime failure handler、Model router、HTTP retry |
+| external run identity / terminal | ExternalRunRepository，采用 OpenCode 消息关联或 DSH 正式 Turn 确认证据 | AgentApplicationService、Run 结果查询、Client Feed | 受 Run 事务锁保护的接纳、身份绑定与终态写入 | `external_runtime_runs`，含 DSH 确认正文及摘要 | RUN_SCOPE | Native Journal、Plan、Snapshot、Model Attempt |
+| DSH 容器与应用恢复 | DshRuntimeAdapter 及固定 Docker 控制；正常应用退出在关闭数据库前收口 | AgentApplicationService、Run 结果查询 | 数据库级独占执行权约束启动恢复，Run 锁保护资源引用更新 | `external_runtime_runs.dsh_resource` | RUN_SCOPE / APPLICATION_SCOPE | Provider 生命周期、业务执行终态 |
 | serial workflow / child run reservation | WorkflowService / WorkflowRepository | Workflow API；Native、OpenCode 接纳读取预留 | Workflow 行锁后取得子 Run 事务锁；子 Run 终态由原 Runtime 确认 | `workflow_versions`、`workflow_runs`、`workflow_step_runs` 与对象归属 | APPLICATION_SCOPE | Native RecoveryCoordinator、OpenCode Session/Prompt、Runtime Budget |
 | CI artifact validation and Native input binding | WorkflowService 调用受信文件校验与 CIStatusService | 下游子 Run 接纳、Workflow 查询 | 上游可信终态后验证，产物引用与下游输入在准出事务冻结，派发前复核 | `workflow_step_runs` 中的结果、产物与输入绑定 | APPLICATION_SCOPE | 原 OpenCode 消息、CI 执行记录、Native Tool 与终态 |
 | Workflow 步骤后人工审批 | WorkflowService / WorkflowRepository | Workflow 查询、决策 API、Native 首次接纳 | 创建、决定与取消用 Workflow 行锁串行化。批准在子 Run 锁内复核后与首次 fence 同事务消费 | `workflow_approvals` 及冻结步骤绑定 | APPLICATION_SCOPE | 上游 OpenCode 终态、Native Run/Tool 执行与工具级 Approval |

@@ -41,6 +41,7 @@ def _user_message_id() -> str:
 
 
 class OpenCodeRuntimeAdapter:
+    kind = "OPENCODE"
     def __init__(
         self,
         instance: OpenCodeInstanceSettings,
@@ -79,6 +80,27 @@ class OpenCodeRuntimeAdapter:
         from core.auth import require_opencode_instance_access
 
         require_opencode_instance_access(principal, self._instance)
+
+    @property
+    def workspace_revision(self) -> str:
+        return self.workflow_target_digest
+
+    def allows_workspace(self, space_id) -> bool:
+        return space_id in self._instance.workspace_spaces
+
+    def allows_fixed_workspace(self, space_id) -> bool:
+        return not self._instance.workspace_spaces or self.allows_workspace(space_id)
+
+    async def workspace_environment(self, *, handshake: bool) -> dict:
+        try:
+            response = await self._client.get("/global/health", timeout=5)
+            response.raise_for_status()
+            data = response.json()
+            if data.get("healthy") is True and isinstance(data.get("version"), str) and data["version"]:
+                return {"version": data["version"][:80]}
+        except (httpx.HTTPError, ValueError, AttributeError):
+            pass
+        raise RuntimeAdapterError("OPENCODE_INSTANCE_UNAVAILABLE", "OpenCode 环境检查未通过")
 
     def workspace_purposes(self) -> tuple[str, ...]:
         if self._instance.repair_repository is not None:
@@ -399,7 +421,10 @@ class OpenCodeRuntimeAdapter:
                 raise
             if source.token.reason is not None:
                 return self._cancelled(result, source.token.reason)
-            durable_reason = await self._runs.dispatch(result.run_id)
+            durable_reason = await (
+                self._runs.dispatch(result.run_id, before_dispatch=request.before_dispatch)
+                if request.before_dispatch is not None else self._runs.dispatch(result.run_id)
+            )
             if durable_reason is not None:
                 source.cancel(durable_reason)
             remaining = deadline - clock()

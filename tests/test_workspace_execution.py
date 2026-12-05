@@ -1,22 +1,28 @@
 """真实 PostgreSQL 与生产 HTTP、发布解析和接纳路径的定向测试。"""
 
 import asyncio
+from dataclasses import replace
 import json
 from uuid import uuid4
 
 import httpx
 import pytest
+from sqlalchemy import func, select
 
 import server
+from core.agent_platform.dsh_runtime_adapter import DshRuntimeAdapter
 from core.agent_platform.registrations import BUSINESS_REGISTRATION_BUNDLE
 from core.agent_platform.workflow import WorkflowError
 from core.auth import AuthError, AuthorizationService
-from core.persistence.models import ObjectOwnershipRow, WorkspaceAgentSubmissionRow, WorkflowVersionRow
+from core.persistence.models import ExternalRunRow, ObjectOwnershipRow, WorkspaceAgentSubmissionRow, WorkflowVersionRow
+from core.runtime.execution_aggregate import canonical_payload_digest
 from core.runtime.model_invocation import ModelAdapterResponse
+from core.settings import Settings
 from core.workspace.configuration import WorkspaceConfiguration
-from core.workspace.contracts import WorkflowCopy, WorkflowEdit
+from core.workspace.contracts import AgentTask, WorkflowCopy, WorkflowEdit
 from core.workspace.service import WorkspaceService
 from core.workspace.tasks import WorkspaceTasks
+from tests.test_dsh_runtime_adapter import ScriptedHost
 from tests.test_opencode_runtime_adapter import _assistant
 from tests.test_runtime_adapter import _native_application
 from tests.test_stage6_wp2_ownership import _create_user, _principal
@@ -39,6 +45,248 @@ def mount(monkeypatch, database, authz, app, supervisor, gate, workflow):
     }.items():
         monkeypatch.setattr(server.app.state, name, value, raising=False)
     return config
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drift", ["volume", "revision"])
+async def test_workspace_runtime_binding_freezes_dispatch_and_preserves_history(clean_database, tmp_path, monkeypatch, drift):
+    owner, app, services, runs, _, _, _, _, chat, supervisor, authz = await setup_text(
+        clean_database, tmp_path, lambda _: httpx.Response(500), capacity=1,
+    )
+    workspace = WorkspaceService(clean_database)
+    space = (await workspace.create_team(owner, "Approved")).space.id
+    shared = (await workspace.create_team(owner, "Shared")).space.id
+    blocked = (await workspace.create_team(owner, "Unapproved")).space.id
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic")
+    monkeypatch.setenv("LOCAL_AGENT_DSH_INSTANCE", json.dumps({
+        "instance_id": "dsh-workspace", "image_id": "sha256:" + "a" * 64,
+        "workspace_volume": "localagent-dsh-workspace", "credential_env": "DEEPSEEK_API_KEY",
+        "allowed_principals": [{"tenant_id": owner.tenant_id, "user_id": str(owner.user_id)}],
+        "workspace": {"spaces": [str(space), str(shared)], "daemon_id": "trusted",
+                      "volume_identity": str(uuid4())},
+    }))
+    adapter = DshRuntimeAdapter(Settings.load().dsh_instance, runs=runs, run_registry=services.run_registry)
+    app._runtime_instances["dsh-workspace"] = adapter
+    host = ScriptedHost("completed")
+    parked, proceed = asyncio.Event(), asyncio.Event()
+    generation = "original"
+
+    async def environment(**kwargs):
+        return {"volume_generation": generation, "version": "0.2.2rc2"}
+
+    async def start(*args, **kwargs):
+        parked.set()
+        await proceed.wait()
+        return host
+
+    monkeypatch.setattr(adapter, "workspace_environment", environment)
+    monkeypatch.setattr(adapter, "_start", start)
+    mount(monkeypatch, clean_database, authz, app, supervisor, services.admission_gate, None)
+    monkeypatch.setattr(server.app.state, "chat_service", chat, raising=False)
+    client, headers = _http(clean_database, authz, None, monkeypatch)
+    prefix = f"/api/v1/spaces/{space}"
+    token = headers(owner)
+    binding = {"target_id": "dsh-workspace", "name": "Approved DSH"}
+
+    async def terminal(run_id):
+        async with asyncio.timeout(6):
+            while True:
+                row = await runs.get(run_id)
+                if row.terminal_status:
+                    return row
+                await asyncio.sleep(.01)
+
+    try:
+        async with client:
+            for space_id, expected in ((blocked, 403), (shared, 201)):
+                response = await client.post(f"/api/v1/spaces/{space_id}/runtime-bindings", headers=token, json=binding)
+                assert response.status_code == expected
+            created = await client.post(prefix + "/runtime-bindings", headers=token, json=binding)
+            assert created.status_code == 201, created.text
+            binding_id = created.json()["id"]
+            url = prefix + "/runtime-bindings/" + binding_id
+            assert (await client.post(url + "/check", headers=token)).json()["environment"]["passed"]
+            edit = {"name": binding["name"], "enabled": True}
+            assert (await client.put(url, headers=token, json=edit)).status_code == 200
+            task = {
+                "kind": "AGENT", "request_id": str(uuid4()), "agent_id": "core_router", "agent_version": "builtin-1",
+                "runtime_kind": "DSH", "runtime_instance_id": binding_id, "input": "synthetic",
+            }
+            accepted = await client.post(prefix + "/tasks", headers=token, json=task)
+            assert accepted.status_code == 202, accepted.text
+            await asyncio.wait_for(parked.wait(), 3)
+            if drift == "volume":
+                generation = "replacement"
+            else:
+                adapter._instance = replace(adapter._instance, workspace_volume_identity=str(uuid4()))
+            proceed.set()
+            failed = await terminal(accepted.json()["run_id"])
+            assert failed.error_code == "WORKSPACE_RUNTIME_DRIFT" and host.prompts == []
+            generation = "original"
+            adapter._instance = replace(adapter._instance, workspace_volume_identity=str(uuid4()))
+            task["request_id"] = str(uuid4())
+            rejected = await client.post(prefix + "/tasks", headers=token, json=task)
+            assert (rejected.status_code, rejected.json()["error"]["code"]) == (409, "WORKSPACE_RUNTIME_DRIFT")
+            assert host.prompts == []
+            assert (await client.delete(url, headers=token)).status_code == 204
+            assert (await runs.get(failed.run_id)).error_code == failed.error_code
+    finally:
+        proceed.set()
+        await supervisor.close()
+
+
+@pytest.mark.asyncio
+async def test_workspace_checks_trusted_runtime_kind_before_admission_and_on_retry(clean_database, tmp_path, monkeypatch):
+    opencode_prompts = []
+
+    async def upstream(request):
+        if request.url.path == "/global/health":
+            return httpx.Response(200, json={"healthy": True, "version": "test-version"})
+        if request.url.path == "/session":
+            return httpx.Response(200, json={"id": "ses_workspace", "directory": opencode.workspace})
+        data = json.loads(request.content)
+        opencode_prompts.append(data["parts"][0]["text"])
+        return httpx.Response(200, json=_assistant("ses_workspace", data["messageID"], "done"))
+
+    owner, app, services, runs, adapter, opencode, _, _, chat, supervisor, authz = await setup_text(
+        clean_database, tmp_path, upstream, capacity=1,
+    )
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic-test-only")
+    monkeypatch.setenv("LOCAL_AGENT_DSH_INSTANCE", json.dumps({
+        "instance_id": "dsh-fixture", "image_id": "sha256:" + "a" * 64,
+        "workspace_volume": "localagent-dsh-fixture", "credential_env": "DEEPSEEK_API_KEY",
+        "allowed_principals": [{"tenant_id": owner.tenant_id, "user_id": str(owner.user_id)}],
+    }))
+    dsh = DshRuntimeAdapter(Settings.load().dsh_instance, runs=runs, run_registry=services.run_registry)
+    app._runtime_instances["dsh-fixture"] = dsh
+    dsh.require_workflow_access(owner)
+    host = ScriptedHost("completed")
+    dsh_starts = slot_attempts = 0
+    reserve = supervisor.try_acquire_slot
+
+    async def start(*_):
+        nonlocal dsh_starts
+        dsh_starts += 1
+        return host
+
+    async def track_slot():
+        nonlocal slot_attempts
+        slot_attempts += 1
+        return await reserve()
+
+    monkeypatch.setattr(dsh, "_start", start)
+    monkeypatch.setattr(supervisor, "try_acquire_slot", track_slot)
+    mount(monkeypatch, clean_database, authz, app, supervisor, services.admission_gate, None)
+    monkeypatch.setattr(server.app.state, "chat_service", chat, raising=False)
+    space = (await WorkspaceService(clean_database).create_team(owner, "Runtime kind checks")).space
+    client, headers = _http(clean_database, authz, None, monkeypatch)
+    task = {
+        "kind": "AGENT", "request_id": str(uuid4()), "agent_id": "core_router", "agent_version": "builtin-1",
+        "runtime_kind": "OPENCODE", "runtime_instance_id": "dsh-fixture", "input": "synthetic task",
+    }
+    path = f"/api/v1/spaces/{space.id}/tasks"
+    try:
+        async with client:
+            for payload, code in (
+                (task, "RUNTIME_INSTANCE_UNAVAILABLE"),
+                ({**task, "runtime_kind": "DSH"}, "RUNTIME_INSTANCE_UNAVAILABLE"),
+            ):
+                denied = await client.post(path, headers=headers(owner), json=payload)
+                assert (denied.status_code, denied.json()["error"]["code"]) == (422, code)
+            async with clean_database.session() as session:
+                assert await session.scalar(select(func.count()).select_from(WorkspaceAgentSubmissionRow)) == 0
+                assert await session.scalar(select(func.count()).select_from(ExternalRunRow)) == 0
+            assert slot_attempts == dsh_starts == len(host.prompts) == 0
+
+            run_id = str(uuid4())
+            direct = await client.post("/api/runtime/execute", headers=headers(owner), json={
+                "agent_id": task["agent_id"], "query": task["input"], "run_id": run_id, "session_id": run_id,
+                "runtime_instance_id": "dsh-fixture", "timeout_seconds": 30,
+            })
+            assert direct.status_code == 200 and direct.json()["status"] == "SUCCEEDED", direct.text
+            assert (await runs.get(run_id)).runtime_kind == "DSH"
+            assert dsh_starts == 1 and host.prompts == [task["input"]]
+
+            # 模拟修复前的持久提交。外部执行行由上面的真实 Adapter 生成。
+            parsed = AgentTask.model_validate(task)
+            async with clean_database.transaction() as session:
+                session.add(WorkspaceAgentSubmissionRow(
+                    run_id=run_id, request_id=parsed.request_id, space_id=space.id,
+                    tenant_id=owner.tenant_id, owner_user_id=owner.user_id,
+                    request_digest=canonical_payload_digest({
+                        "space_id": str(space.id), **parsed.model_dump(mode="json"),
+                    }),
+                    configuration={
+                        "runtime_kind": "OPENCODE", "runtime_instance_id": "dsh-fixture",
+                        "agent_id": task["agent_id"], "agent_version": task["agent_version"],
+                        "runtime_target_digest": dsh.workflow_target_digest,
+                        "input_digest": canonical_payload_digest(task["input"]),
+                    },
+                ))
+            retry = await client.post(path, headers=headers(owner), json=task)
+            assert (retry.status_code, retry.json()["error"]["code"]) == (409, "WORKSPACE_ADMISSION_UNCONFIRMED")
+            assert slot_attempts == 0 and dsh_starts == 1 and host.prompts == [task["input"]]
+
+            valid = {**task, "request_id": str(uuid4()), "runtime_instance_id": opencode.instance_id}
+            accepted = await client.post(path, headers=headers(owner), json=valid)
+            assert accepted.status_code == 202, accepted.text
+            accepted_id = accepted.json()["run_id"]
+            repeated = await client.post(path, headers=headers(owner), json=valid)
+            assert repeated.status_code == 202 and repeated.json()["run_id"] == accepted_id
+            async with asyncio.timeout(5):
+                while not (await runs.get(accepted_id)).terminal_status:
+                    await asyncio.sleep(.01)
+            assert opencode_prompts == [task["input"]] and slot_attempts == 1
+            async with clean_database.session() as session:
+                saved = await session.get(WorkspaceAgentSubmissionRow, accepted_id)
+                external = await session.get(ExternalRunRow, accepted_id)
+                assert saved.configuration["runtime_kind"] == external.runtime_kind == "OPENCODE"
+                assert saved.configuration["runtime_instance_id"] == external.instance_id == opencode.instance_id
+                assert saved.configuration["runtime_target_digest"] == adapter.workflow_target_digest
+
+            approved = (await WorkspaceService(clean_database).create_team(owner, "OpenCode approved Space")).space
+            monkeypatch.setattr(adapter, "_instance", replace(opencode, workspace_spaces=frozenset({approved.id})))
+            denied = await client.post(path, headers=headers(owner), json={**valid, "request_id": str(uuid4())})
+            assert denied.status_code == 403, denied.text
+            assert denied.json()["error"]["code"] == "AUTHORIZATION_FORBIDDEN"
+            for area, expected in ((space, False), (approved, True)):
+                directory = await client.get(f"/api/v1/spaces/{area.id}/runtime-instances", headers=headers(owner))
+                assert directory.status_code == 200, directory.text
+                item = next(item for item in directory.json() if item["id"] == opencode.instance_id)
+                assert ("AGENT_TEXT" in item["purposes"]) is expected
+                assert "WORKFLOW_TEXT" in item["purposes"]
+            assert opencode_prompts == [task["input"]] and slot_attempts == 1
+            binding_path = f"/api/v1/spaces/{approved.id}/runtime-bindings"
+            binding = await client.post(binding_path, headers=headers(owner), json={
+                "target_id": opencode.instance_id, "name": "Approved OpenCode",
+            })
+            assert binding.status_code == 201, binding.text
+            binding_id = binding.json()["id"]
+            binding_url = f"{binding_path}/{binding_id}"
+            checked = await client.post(binding_url + "/check", headers=headers(owner))
+            assert checked.json()["environment"]["version"] == "test-version", checked.text
+            assert (await client.put(binding_url, headers=headers(owner), json={
+                "enabled": True, "name": "Approved OpenCode",
+            })).status_code == 200
+            bound_task = {**valid, "request_id": str(uuid4()), "runtime_instance_id": binding_id}
+            assert (await client.post(path, headers=headers(owner), json=bound_task)).status_code == 404
+            bound_run_id = str(uuid4())
+            direct = await client.post("/api/runtime/execute", headers=headers(owner), json={
+                "agent_id": task["agent_id"], "query": task["input"], "run_id": bound_run_id,
+                "session_id": bound_run_id, "runtime_instance_id": binding_id, "timeout_seconds": 30,
+            })
+            assert direct.status_code == 422, direct.text
+            assert await runs.get(bound_run_id) is None
+            accepted = await client.post(f"/api/v1/spaces/{approved.id}/tasks", headers=headers(owner), json=bound_task)
+            assert accepted.status_code == 202, accepted.text
+            async with asyncio.timeout(5):
+                while not (bound := await runs.get(accepted.json()["run_id"])).terminal_status:
+                    await asyncio.sleep(.01)
+            assert bound.terminal_status == "SUCCEEDED" and bound.instance_id == opencode.instance_id
+            assert opencode_prompts == [task["input"], task["input"]] and slot_attempts == 2
+    finally:
+        await supervisor.close()
+        await adapter.close()
 
 
 @pytest.mark.asyncio
