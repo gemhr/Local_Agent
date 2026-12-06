@@ -8,6 +8,8 @@ import { errorText, type Principal, type Space, WorkspaceApi } from './api'
 import { Banner, SpaceIdentity, SpacesPage } from './spaces'
 import { AgentsPage, RuntimePage, TasksPage, WorkflowsPage } from './execution-pages'
 import { ApprovalCenter, HomeActivity, TaskBoard, TaskDetailPage } from './observation-pages'
+import { ChatPage } from './chat-page'
+import { EvaluationPage } from './evaluation-page'
 
 type Session = { api: WorkspaceApi; principal: Principal }
 
@@ -160,6 +162,8 @@ function Workspace({ session, onLogout }: { session: Session; onLogout: () => vo
       <nav aria-label="主导航">
         <p className="nav-label">工作台</p>
         <NavLink to={`/${search}`} end><House size={18} /> <span>Workspace 首页</span></NavLink>
+        <NavLink to={`/chat${search}`}><Bot size={18} /> <span>普通聊天</span></NavLink>
+        <NavLink to={`/evaluations${search}`}><Activity size={18} /> <span>评测中心</span></NavLink>
         <NavLink to={`/tasks${search}`} end><ListTodo size={18} /> <span>我的任务</span></NavLink>
         <NavLink to={`/approvals${search}`}><ClipboardCheck size={18} /> <span>审批中心</span></NavLink>
         <NavLink to={`/agents${search}`}><Bot size={18} /> <span>Agent</span></NavLink>
@@ -205,6 +209,8 @@ function Workspace({ session, onLogout }: { session: Session; onLogout: () => vo
               <Route path="/tasks/new" element={<TasksPage key={selected.id} api={session.api} space={selected} />} />
               <Route path="/tasks" element={<TaskBoard key={selected.id} api={session.api} space={selected} />} />
               <Route path="/tasks/:kind/:taskId" element={<TaskDetailPage api={session.api} />} />
+              <Route path="/chat" element={<ChatPage key={selected.id} api={session.api} space={selected} user={principal.user_id} />} />
+              <Route path="/evaluations" element={<EvaluationPage key={selected.id} api={session.api} space={selected} user={principal.user_id} />} />
               <Route path="/approvals" element={<ApprovalCenter key={selected.id} api={session.api} space={selected} />} />
               <Route path="*" element={<Navigate to={`/${search}`} replace />} />
             </Routes> : <Banner tone="error">服务端未返回个人空间。<button className="text-button" onClick={reload}>重试</button></Banner>}

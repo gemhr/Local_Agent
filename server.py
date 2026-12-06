@@ -33,7 +33,13 @@ from core.workspace.configuration import WorkspaceConfiguration
 from core.workspace.execution_http import router as workspace_execution_router
 from core.workspace.observation_http import router as workspace_observation_router
 from core.workspace.service import WorkspaceError, WorkspaceService
+from core.workspace.evaluation_client import EvaluationClient
+from core.workspace.evaluation_http import router as workspace_evaluation_router
+from core.workspace.evaluation_execution import router as workspace_evaluation_worker_router
+from core.workspace.chat_citations import capture_chat_citations
 from core.workspace.tasks import WorkspaceTasks
+from core.workspace.chat import MANAGED_CHAT_PREFIX, WorkspaceChat, session_key
+from core.workspace.chat_http import WorkspaceChatTurn, router as workspace_chat_router
 from core.auth import (
     AUTH_INVALID_TOKEN,
     AUTHORIZATION_FORBIDDEN,
@@ -416,7 +422,7 @@ MAX_RESUME_CURSOR = 2_147_483_647
 
 
 try:
-    from core.knowledge_base.vector_db_manager import VectorDBManager
+    from core.knowledge_base.vector_db_manager import PreflightStatus, VectorDBManager
     vector_db_import_error: Exception | None = None
 except Exception as exc:  # pragma: no cover
     VectorDBManager = None
@@ -756,6 +762,7 @@ async def lifespan(app: FastAPI):
     app.state.auth_service = AuthService(persistence_database, settings)
     app.state.authorization_service = AuthorizationService(persistence_database)
     app.state.workspace_service = WorkspaceService(persistence_database)
+    app.state.workspace_chat = WorkspaceChat(persistence_database, settings.session_idle_timeout_seconds)
     app.state.evaluation_job_service = EvaluationJobService(
         persistence_database, observability=observability_service
     )
@@ -992,7 +999,7 @@ async def lifespan(app: FastAPI):
                 chroma_preflight = db_manager.collection_preflight()
                 if chroma_preflight.status is PreflightStatus.NEW:
                     db_manager.publish_collection_marker()
-                elif chroma_preflight.status is PreflightStatus.REBUILD_REQUIRED:
+                elif chroma_preflight.status is not PreflightStatus.CURRENT:
                     raise _ChromaRebuildRequiredError()
             logger.info(
                 "Knowledge base runtime initialized",
@@ -1176,6 +1183,13 @@ async def lifespan(app: FastAPI):
         await initialization_stack.fail(
             RuntimeError("LOCAL_AGENT_LLM_BACKEND 必须是 local、remote、hybrid 或 scripted")
         )
+    app.state.workspace_chat.model_profiles.update({
+        profile.profile_id.value: f"{profile.model_identity} · {profile.profile_id.value}"
+        for profile in profiles
+    })
+    app.state.workspace_chat.knowledge_enabled = (
+        db_manager is not None and knowledge_base_error is None and settings.workspace_shared_kb
+    )
     engine = engines.get(ModelProfileId.LOCAL_FAST) or engines[ModelProfileId.REMOTE_ADVANCED]
     breaker_registry = ModelCircuitBreakerRegistry(
         ModelCircuitBreakerConfig(
@@ -1767,7 +1781,15 @@ async def lifespan(app: FastAPI):
     initialization_stack.release()
     await recovery_coordinator.start()
     stage13_delivery_client = None
+    app.state.evaluation_client = None
+    app.state.workspace_evaluation_settings = settings
+    app.state.evaluation_config_invalid = False
     try:
+        try:
+            app.state.evaluation_client = EvaluationClient.from_settings(settings)
+        except (OSError, ValueError):
+            app.state.evaluation_config_invalid = True
+            logger.warning("Evaluation service configuration rejected")
         if os.getenv("LOCAL_AGENT_STAGE13_DELIVERY_ENABLED") == "1":
             from core.stage13.delivery_http import compose_delivery
             import httpx
@@ -1786,6 +1808,8 @@ async def lifespan(app: FastAPI):
             )
         yield
     finally:
+        if app.state.evaluation_client is not None:
+            await app.state.evaluation_client.close()
         runtime_services.begin_shutdown()
         runtime_services.admission_gate.close_admission()
         if dsh_adapter is not None:
@@ -2982,6 +3006,8 @@ async def _bind_new_run_and_conversation(
     request: Request, *, run_id: str, agent_id: str, session_id: str | None = None
 ) -> None:
     """以认证 Principal 持久化对象归属，不接管 Runtime 运行态。"""
+    if session_id is not None and session_id.startswith(MANAGED_CHAT_PREFIX):
+        raise HTTPException(409, "CHAT_SESSION_MANAGED")
     principal = request.state.principal
     authz = _authorization_service(request)
     await authz.bind_new(principal, "CONVERSATION", _memory_access(request, agent_id, session_id).conversation_id)
@@ -3140,6 +3166,8 @@ async def chat_endpoint(payload: ChatRequest, request: Request):
     Returns:
         StreamingResponse: 纯文本增量响应流。
     """
+    if payload.file_path:
+        raise HTTPException(status_code=422, detail="CHAT_HOST_FILE_PATH_UNSUPPORTED")
     service = require_agent_application_service()
     runtime_service = require_service()
     run_registry = _run_registry_for(runtime_service)
@@ -3161,16 +3189,11 @@ async def chat_endpoint(payload: ChatRequest, request: Request):
         request, run_id=run_id, agent_id=payload.agent_id, session_id=payload.session_id
     )
 
-    coordinated_query = payload.query
-    if payload.file_path:
-        coordinated_query += (
-            f"\n\nPlease analyze this file path: '{payload.file_path}'"
-        )
     stream = service.stream(
         ExecutionRequest(
             agent_id=payload.agent_id,
             session_id=payload.session_id,
-            input=coordinated_query,
+            input=payload.query,
             run_id=run_id,
         ),
         retrieval_cache_authz_domain=request.state.principal.authz_domain_id,
@@ -3228,6 +3251,12 @@ async def chat_endpoint(payload: ChatRequest, request: Request):
 @v1_router.post("/chat")
 async def v1_chat_endpoint(payload: V1ChatRequest, request: Request):
     """启动 Run；订阅生命周期由独立 SSE endpoint 管理。"""
+    return await _launch_v1_chat(payload, request)
+
+
+async def _launch_v1_chat(payload: V1ChatRequest, request: Request, *, managed=None):
+    if payload.file_path:
+        raise HTTPException(status_code=422, detail="CHAT_HOST_FILE_PATH_UNSUPPORTED")
     service = require_agent_application_service()
     run_id = payload.run_id or uuid.uuid4().hex
     try:
@@ -3238,14 +3267,21 @@ async def v1_chat_endpoint(payload: V1ChatRequest, request: Request):
     if supervisor is None:
         raise HTTPException(status_code=503, detail="RUN_SUPERVISOR_UNAVAILABLE")
     reserved_slot = await supervisor.acquire_slot()
+    dispatch = None
     try:
-        await _bind_new_run_and_conversation(
-            request, run_id=run_id, agent_id=payload.agent_id, session_id=payload.session_id
-        )
+        if managed is None:
+            await _bind_new_run_and_conversation(
+                request, run_id=run_id, agent_id=payload.agent_id, session_id=payload.session_id
+            )
+        else:
+            chat, space_id, session_id, attachments, use_knowledge = managed
+            dispatch = await chat.reserve(request.state.principal, space_id, session_id, run_id,
+                                          payload.query, attachments, use_knowledge)
+            if not dispatch:
+                supervisor.release_slot(reserved_slot)
+                return {"run_id": run_id, "events_url": f"/api/v1/runs/{run_id}/events"}
         if payload.runtime_instance_id is not None:
             await _authorize_external_instance(request, run_id, payload.runtime_instance_id)
-            if payload.file_path:
-                raise HTTPException(status_code=422, detail="RUNTIME_INSTANCE_UNAVAILABLE")
             admission = getattr(require_service(), "admission_gate", None)
             if admission is not None and not admission.accepts_new_runs:
                 raise HTTPException(status_code=503, detail="RUNTIME_SHUTTING_DOWN")
@@ -3253,9 +3289,7 @@ async def v1_chat_endpoint(payload: V1ChatRequest, request: Request):
         supervisor.release_slot(reserved_slot)
         raise
     try:
-        query = payload.query
-        if payload.file_path:
-            query += f"\n\nPlease analyze this file path: '{payload.file_path}'"
+        query = dispatch.instruction if dispatch is not None else payload.query
         stream = service.stream(
             ExecutionRequest(
                 agent_id=payload.agent_id,
@@ -3268,7 +3302,11 @@ async def v1_chat_endpoint(payload: V1ChatRequest, request: Request):
             retrieval_cache_authz_domain=request.state.principal.authz_domain_id,
             memory_access_context=_memory_access(request, payload.agent_id, getattr(payload, "session_id", None)),
             require_new_run=payload.runtime_instance_id is None,
+            **({"ordinary_chat": True, "chat_model_profile": dispatch.profile, "chat_use_knowledge": dispatch.use_knowledge}
+               if dispatch is not None else {}),
         )
+        if managed is not None:
+            stream = capture_chat_citations(stream, managed[0], run_id, _retrieval_evaluation_collector(run_id))
         # 两条路径的首个事件都在持久接纳后产生，且已写入 Client Feed。
         try:
             await anext(stream)
@@ -3288,6 +3326,8 @@ async def v1_chat_endpoint(payload: V1ChatRequest, request: Request):
         supervisor.release_slot(reserved_slot)
         if "stream" in locals():
             await stream.aclose()
+        if managed is not None:
+            await managed[0].reject(run_id)
         raise
     return {"run_id": run_id, "events_url": f"/api/v1/runs/{run_id}/events"}
 
@@ -4146,10 +4186,35 @@ async def cancel_workflow_run(workflow_run_id: uuid.UUID, request: Request):
     return await _workflow_service(request).cancel(request.state.principal, str(workflow_run_id))
 
 
+@v1_router.post("/spaces/{space_id}/chat-sessions/{session_id}/turns", status_code=202)
+async def workspace_chat_turn(space_id: uuid.UUID, session_id: uuid.UUID, payload: WorkspaceChatTurn, request: Request):
+    chat = request.app.state.workspace_chat
+    return await _launch_v1_chat(
+        V1ChatRequest(run_id=str(payload.run_id), agent_id="core_router", session_id=session_key(session_id), query=payload.input),
+        request, managed=(chat, space_id, session_id, payload.attachment_ids, payload.use_knowledge),
+    )
+
+
 v1_router.include_router(workspace_router)
+v1_router.include_router(workspace_chat_router)
+v1_router.include_router(workspace_evaluation_router)
 v1_router.include_router(workspace_execution_router)
 v1_router.include_router(workspace_observation_router)
 app.include_router(v1_router)
+app.include_router(workspace_evaluation_worker_router)
+
+_WORKSPACE_DIST = FilePath(__file__).resolve().parent / "web" / "dist"
+if (_WORKSPACE_DIST / "assets").is_dir():
+    app.mount("/workspace/assets", StaticFiles(directory=str(_WORKSPACE_DIST / "assets")), name="workspace-assets")
+
+
+@app.get("/workspace", include_in_schema=False)
+@app.get("/workspace/{path:path}", include_in_schema=False)
+async def workspace_frontend(path: str = ""):
+    index = _WORKSPACE_DIST / "index.html"
+    if not index.is_file():
+        raise HTTPException(status_code=404, detail="WORKSPACE_BUILD_UNAVAILABLE")
+    return FileResponse(index, headers={"Cache-Control": "no-store"})
 
 
 # WP2 Frozen Contract：approval 命令面的 domain error → HTTP 投影。

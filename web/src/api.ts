@@ -46,10 +46,21 @@ const messages: Record<string, string> = {
   WORKFLOW_APPROVAL_DECISION_CONFLICT: '审批已被处理或状态变化，请查看最新状态。',
   WORKFLOW_APPROVAL_INVALIDATED: '此审批已失效。',
   WORKFLOW_APPROVAL_BINDING_MISMATCH: '审批绑定已变化，请重新读取审批记录。',
+  CHAT_SESSION_SUSPENDED: '当前会话已挂起，请先继续会话。',
+  CHAT_RUN_UNSETTLED: '上一轮仍在执行或等待确认。',
+  CHAT_REQUEST_CONFLICT: '该消息标识已用于其他提交。',
+  EVALUATION_NOT_CONFIGURED: '当前空间尚未配置评测项目。',
+  EVALUATION_ACCESS_DENIED: '当前身份没有此评测操作权限。',
+  EVALUATION_NOT_FOUND: '当前项目中找不到该评测资源。',
+  EVALUATION_UNAVAILABLE: '评测服务暂不可用。可稍后重新加载。',
+  EVALUATION_SUBMISSION_UNKNOWN: '暂未确认提交结果。请查任务列表或重试同一提交。',
+  EVALUATION_CONFLICT: '评测资源版本或提交标识冲突。',
+  EVALUATION_PRECONDITION: '评测资源当前状态不允许此操作。',
+  EVALUATION_INVALID_REQUEST: '请求不符合评测合同，请检查数据集版本与配置。',
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly code?: string) {
     super(message)
   }
 }
@@ -74,14 +85,14 @@ export class WorkspaceApi {
     this.#token = token
   }
 
-  private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  private async request<T>(path: string, init: RequestInit = {}, prefix = '/api/v1'): Promise<T> {
     const timeout = AbortSignal.timeout(12_000)
     const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout
     const headers = new Headers({ Authorization: `Bearer ${this.#token}` })
-    if (init.body) headers.set('Content-Type', 'application/json')
+    if (init.body) headers.set('Content-Type', init.body instanceof Blob ? 'application/octet-stream' : 'application/json')
     let response: Response
     try {
-      response = await fetch(`/api/v1${path}`, {
+      response = await fetch(`${prefix}${path}`, {
         ...init, headers, signal, cache: 'no-store', credentials: 'omit', redirect: 'error',
       })
     } catch (error) {
@@ -93,7 +104,7 @@ export class WorkspaceApi {
       const body = await response.json().catch(() => null)
       const code = body?.error?.code
       const message = typeof code === 'string' && Object.hasOwn(messages, code) ? messages[code] : statusMessage(response.status)
-      throw new ApiError(response.status, message)
+      throw new ApiError(response.status, message, typeof code === 'string' ? code : undefined)
     }
     return response.status === 204 ? undefined as T : response.json()
   }
@@ -136,6 +147,17 @@ export class WorkspaceApi {
     })
   }
 
+  uploadChatAttachment<T>(spaceId: string, path: string, file: File, signal: AbortSignal) {
+    return this.request<T>(`/spaces/${encodeURIComponent(spaceId)}/${path}/attachments?name=${encodeURIComponent(file.name)}`,
+      { method: 'POST', body: file, signal })
+  }
+
+  toolApproval(run: string, approval: string, action: 'approve' | 'reject', digest: string, signal: AbortSignal) {
+    return this.request<{ effective_status: string }>(
+      `/runtime/runs/${encodeURIComponent(run)}/tool-approvals/${encodeURIComponent(approval)}/${action}`,
+      { method: 'POST', body: JSON.stringify({ invocation_binding_digest: digest }), signal }, '/api')
+  }
+
   observation<T>(path: string, signal: AbortSignal) {
     return this.request<T>(path, { signal })
   }
@@ -145,12 +167,16 @@ export class WorkspaceApi {
   }
 
   async eventStream(runId: string, cursor: number, signal: AbortSignal) {
-    const response = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/events?after_cursor=${cursor}`, {
-      headers: { Authorization: `Bearer ${this.#token}`, Accept: 'text/event-stream' },
-      signal, cache: 'no-store', credentials: 'omit', redirect: 'error',
-    })
-    if (response.status === 401) this.onUnauthorized?.()
-    if (!response.ok || !response.body) throw new ApiError(response.status, statusMessage(response.status))
-    return response.body.pipeThrough(new TextDecoderStream())
+    const opening = new AbortController()
+    const timer = setTimeout(() => opening.abort(), 12_000)
+    try {
+      const response = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/events?after_cursor=${cursor}`, {
+        headers: { Authorization: `Bearer ${this.#token}`, Accept: 'text/event-stream' },
+        signal: AbortSignal.any([signal, opening.signal]), cache: 'no-store', credentials: 'omit', redirect: 'error',
+      })
+      if (response.status === 401) this.onUnauthorized?.()
+      if (!response.ok || !response.body) throw new ApiError(response.status, statusMessage(response.status))
+      return response.body.pipeThrough(new TextDecoderStream())
+    } finally { clearTimeout(timer) }
   }
 }

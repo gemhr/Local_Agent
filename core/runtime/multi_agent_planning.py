@@ -385,10 +385,13 @@ class PlanResolver:
         registry: AgentRegistry,
         compiler: PlanCompilerProtocol,
         planning_model: PlanningModel | None = None,
+        *,
+        direct_only: bool = False,
     ) -> None:
         self._registry = registry
         self._compiler = compiler
         self._planning_model = planning_model
+        self._direct_only = direct_only
 
     def performer_versions(self, plan: Plan, *, entry_agent_id: str) -> dict[str, str]:
         """返回被冻结 Plan performer 与 entry 的当前 catalog version facts。"""
@@ -462,7 +465,7 @@ class PlanResolver:
                 DelegatedPlanDecision(tasks, workflow.synthesis_required),
                 planning_source=PlanningSource.EXPLICIT_ENTRY,
             )
-        if definition is not None and definition.execution_binding.kind == "direct":
+        if self._direct_only or (definition is not None and definition.execution_binding.kind == "direct"):
             return self._compiler.compile(
                 DirectAnswerDecision(selected.agent_id, "REGISTERED_DIRECT"),
                 planning_source=PlanningSource.EXPLICIT_ENTRY,

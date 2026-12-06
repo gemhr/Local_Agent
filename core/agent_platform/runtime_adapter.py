@@ -36,6 +36,9 @@ class RuntimeRequest:
     workflow_dispatch_token: str | None = None
     before_dispatch: Callable[..., Awaitable[None]] | None = field(default=None, repr=False)
     workspace_volume_generation: str | None = None
+    ordinary_chat: bool = False
+    chat_model_profile: str | None = None
+    chat_use_knowledge: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +160,9 @@ class NativeRuntimeAdapter:
         async with aclosing(self._chat_service.stream_coordinated_agent_events(
             request.agent_id, request.input, _result_out=results, **self._chat_kwargs(request),
             **({"require_new_run": True} if request.require_new_run else {}),
+            **({"ordinary_chat": True} if request.ordinary_chat else {}),
+            **({"chat_model_profile": request.chat_model_profile} if request.chat_model_profile else {}),
+            **({"chat_use_knowledge": True} if request.chat_use_knowledge else {}),
         )) as events:
             async for event in events:
                 chunk = wire_adapter.adapt(event)

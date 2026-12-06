@@ -288,7 +288,7 @@ class MultiAgentDriver:
         specialist、synthesis 与多步 Plan 的任何 step 都不携带 bundle。
         """
         bundle = getattr(self._coordinator, "memory_context_bundle", None)
-        if bundle is None or bundle.record_count == 0:
+        if bundle is None or (bundle.record_count == 0 and not bundle.scoped_history):
             return None
         if bundle.entry_agent_id != claim_agent_id:
             return None

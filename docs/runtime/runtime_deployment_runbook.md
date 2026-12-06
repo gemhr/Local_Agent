@@ -5,13 +5,13 @@ Stage6 当前部署合同：Windows Native 仍可用；backend 同时支持 Dock
 ## 1. Deployment Topology
 
 ```text
-PyQt6 Desktop Client（Windows native）
+AgentCore Web（浏览器）
   → LocalAgent API（Windows native / Docker Compose / Kubernetes，单 active replica）
       → PostgreSQL + Redis
       → Kafka → Publisher / Worker（允许重叠实例）
 ```
 
-- Windows Native 的 Client/Server 各自启动时执行一次 `Settings.load()`。
+- Windows Native 的 Server 在启动时执行 `Settings.load()`。
 - Docker Compose 与 Kubernetes 使用同一 non-root backend image、多角色 entrypoint。
 - API 单 active replica 是合同；Publisher/Worker 的并发正确性由 PostgreSQL 与 Kafka 合同承担。
 
@@ -55,7 +55,7 @@ uv run python server.py
 
 明确**单进程**：本命令启动且只启动一个 server application process。
 
-> Server 就绪以 lifespan READY 为界；`GET /readyz` 返回 200（`READY` / `READY_DEGRADED`）即可被 Client startup handshake 视为 ready。Server 本身无 continuous monitoring。
+> Server 就绪以 lifespan READY 为界；`GET /readyz` 返回 200（`READY` / `READY_DEGRADED`）即可确认 API ready。Server 本身无 continuous monitoring。
 
 可选替代启动（同样单进程）：
 
@@ -63,34 +63,11 @@ uv run python server.py
 uv run uvicorn server:app
 ```
 
-## 5. Client Startup
+## 5. Web 工作台
 
-Server 应优先启动（Server preferred first），再执行：
+从 `web/` 执行 `npm run build` 后启动后端。就绪后访问 `http://127.0.0.1:8000/workspace/`。开发热更新可使用 `npm run dev`。API 就绪由 `GET /readyz` 表达。
 
-```powershell
-uv run python main.py
-```
-
-Client 启动链：`Settings.load()` → `validate_role_configuration(CLIENT_ROLE)` → UI 装配 → 启动一次 background `ReadinessWorker(QThread)` 做 bounded `GET /readyz` probe。
-
-**Startup readiness handshake = SUPPORTED**：
-
-```text
-Client 构造 UI（不阻塞 Qt event loop）
-→ background QThread 执行 bounded /readyz probe（request timeout 1.0s /
-  total deadline 30.0s / retry interval 0.5s / jitter=none）
-→ ready（HTTP 200 + typed four-field body + status ∈ {READY, READY_DEGRADED}）
-   → 只触发一次首屏 history fetch
-→ unavailable（deadline 耗尽 / 404 / malformed body / 200 + non-ready status）
-   → 追加一次固定 safe 系统消息，worker 退出
-```
-
-- 成功与失败均为 terminal：worker 一次 probe 后退出，不做 continuous monitoring、不做 auto reconnect、不提供 manual readiness button。
-- 每次 request timeout = `min(1.0s, remaining_deadline)`；sleep 也不跨过 deadline。客户端进程退出时 `requestInterruption()` + bounded wait。
-- Worker Session 显式使用 `settings.client_trust_env`（与聊天/历史/搜索/取消/记忆 Session 一致），不重新读取 env。
-- 版本兼容 / fingerprint：**NOT_IMPLEMENTED（DEFER_TO_WP4）**；WP1-C handshake 只有 `GET /readyz`，没有 `/metadata` / `/version`。
-
-> Client 启动时若 Server 尚未就绪：UI 照常可用，首屏 history 不启动，聊天请求沿用既有单次失败提示。部署建议仍是 Server 先启动。
+启动评测依赖与独立服务的步骤见 [统一工作台部署](workspace_deployment.md)。
 
 ## 6. Configuration Injection
 
@@ -205,10 +182,9 @@ Client 进程绝不打开或修改 Server persistence。
 
 ```text
 LOCAL_AGENT_REMOTE_TRUST_ENV  = Server → Remote LLM httpx.AsyncClient
-LOCAL_AGENT_CLIENT_TRUST_ENV  = Desktop Client → LocalAgent Server Session
 ```
 
-`LOCAL_AGENT_CLIENT_TRUST_ENV` 控制 **Desktop Client → LocalAgent Server 的所有 Client HTTP Session** 的 `requests.Session.trust_env`：为 `true`（默认）时继承进程系统 proxy；为 `false` 时不继承。覆盖聊天（`/api/chat`）、历史分页（`/api/history`）、搜索（`/api/search`）、取消（`/api/runtime/runs/{run_id}/cancel`）与记忆管理（`/api/memory`）五类传输；`/api/memory` Session 由 `main.py` 启动快照经 `ChatPanel` 透传给 `MemoryManagerDialog`。所有 Client Session 显式使用 `settings.client_trust_env`，不重新读 env。修改其中一个不得改变另一个。`LOCAL_AGENT_REMOTE_TRUST_ENV` 仍只属于 Server → Remote LLM transport，与 Client proxy 无关。
+浏览器使用自身的网络代理配置。历史 `LOCAL_AGENT_CLIENT_TRUST_ENV` 解析仍兼容开发调用方，Web 工作台无需此配置。服务器模型 transport 独立使用 `LOCAL_AGENT_REMOTE_TRUST_ENV`。
 
 PowerShell 示例：
 

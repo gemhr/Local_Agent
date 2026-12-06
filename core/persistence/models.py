@@ -667,6 +667,7 @@ class WorkflowRunRow(PersistenceBase):
     owner_user_id: Mapped[object] = mapped_column(Uuid(as_uuid=True), nullable=False)
     space_id: Mapped[UUID | None] = mapped_column(Uuid)
     request_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    evaluation_link: Mapped[str | None] = mapped_column(String(64))
     handoff_input: Mapped[dict | None] = mapped_column(JSONB)
     repair_baseline: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     approval_phase: Mapped[str | None] = mapped_column(String(32))
@@ -727,6 +728,49 @@ class WorkspaceWorkflowRow(PersistenceBase):
     revision: Mapped[int] = mapped_column(Integer)
     published_revision: Mapped[int | None] = mapped_column(Integer)
     latest_version: Mapped[int] = mapped_column(Integer)
+
+
+class WorkspaceChatSessionRow(PersistenceBase):
+    __tablename__ = "workspace_chat_sessions"
+    __table_args__ = (
+        ForeignKeyConstraint(("space_id", "tenant_id"), ("spaces.id", "spaces.tenant_id")),
+        ForeignKeyConstraint(("owner_user_id", "tenant_id"), ("users.id", "users.tenant_id")),
+        Index("ix_workspace_chat_sessions_owner", "space_id", "owner_user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    space_id: Mapped[UUID] = mapped_column(Uuid)
+    tenant_id: Mapped[str] = mapped_column(String(64))
+    owner_user_id: Mapped[UUID] = mapped_column(Uuid)
+    title: Mapped[str] = mapped_column(String(120))
+    last_activity_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    model_profile: Mapped[str] = mapped_column(String(32), server_default="default")
+
+
+class WorkspaceChatTurnRow(PersistenceBase):
+    __tablename__ = "workspace_chat_turns"
+    __table_args__ = (Index("ix_workspace_chat_turns_session", "session_id", "created_at"),)
+
+    run_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    session_id: Mapped[UUID] = mapped_column(ForeignKey("workspace_chat_sessions.id"))
+    input: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    rejected: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    attachment_ids: Mapped[list] = mapped_column(JSONB, server_default=text("'[]'"))
+    citations: Mapped[list] = mapped_column(JSONB, server_default=text("'[]'"))
+    use_knowledge: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+
+
+class WorkspaceChatAttachmentRow(PersistenceBase):
+    __tablename__ = "workspace_chat_attachments"
+    __table_args__ = (Index("ix_workspace_chat_attachment_session", "session_id"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    session_id: Mapped[UUID] = mapped_column(ForeignKey("workspace_chat_sessions.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(String(120))
+    content: Mapped[str] = mapped_column(Text)
+    digest: Mapped[str] = mapped_column(String(64))
 
 
 class WorkspaceRuntimeBindingRow(PersistenceBase):
@@ -1901,6 +1945,9 @@ CANONICAL_TABLES = (
     "workspace_workflows",
     "workspace_agent_submissions",
     "workspace_runtime_bindings",
+    "workspace_chat_attachments",
+    "workspace_chat_turns",
+    "workspace_chat_sessions",
     "evaluation_jobs",
     "evaluation_results",
     "outbox_events",

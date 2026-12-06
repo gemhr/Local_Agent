@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ALLOWED_ENV_READER = Path("core/settings.py")
 
 _PRODUCTION_FILES = (
-    [Path("server.py"), Path("main.py")]
+    [Path("server.py")]
     + sorted(Path("core").rglob("*.py"))
     + sorted(Path("tools").rglob("*.py"))
     + sorted(Path("ui").rglob("*.py"))

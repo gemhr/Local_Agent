@@ -155,7 +155,8 @@ class WorkflowService:
             raise WorkflowError("WORKFLOW_DEFINITION_DRIFT")
         return exact, digest, targets
 
-    async def create(self, principal, workflow_id, request_id: UUID, expected_version=None, *, incident_id=None, execution_id=None, space_id=None):
+    async def create(self, principal, workflow_id, request_id: UUID, expected_version=None, *, incident_id=None, execution_id=None, space_id=None,
+                     evaluation_digest=None, evaluation_link=None):
         await self._authz.require_current_human(principal)
         if space_id is not None:
             async with self._repository.database.session() as session:
@@ -173,6 +174,9 @@ class WorkflowService:
                 definition, digest, targets = self._resolve(principal, workflow_id, expected_version)
             else:
                 definition, digest, targets = await self._resolve_published(principal, space_id, workflow_id, expected_version)
+            if evaluation_digest is not None and (definition.result_binding is not None
+                    or definition.approval_phase is not None or digest != evaluation_digest):
+                raise WorkflowError("WORKFLOW_DEFINITION_DRIFT", 409)
             if (definition.result_binding is not None) != (handoff_input is not None):
                 raise WorkflowError("WORKFLOW_CI_INPUT_INVALID", 422)
             baseline = None
@@ -207,6 +211,7 @@ class WorkflowService:
             try:
                 run, created = await self._repository.create(
                     principal, request_id, definition, digest, handoff_input=handoff_input, space_id=space_id,
+                    **({"manage": True, "evaluation_link": evaluation_link} if evaluation_digest is not None else {}),
                     **({"repair_baseline": baseline} if baseline is not None else {}),
                 )
             except artifacts.WorkflowArtifactError as exc:
@@ -216,7 +221,9 @@ class WorkflowService:
             if created:
                 await self._start(run.workflow_run_id, principal)
         if (run.workflow_id != workflow_id or run.space_id != space_id or run.handoff_input != handoff_input
-                or (expected_version is not None and run.workflow_version != expected_version)):
+                or run.evaluation_link != evaluation_link
+                or (expected_version is not None and run.workflow_version != expected_version)
+                or (evaluation_digest is not None and run.definition_digest != evaluation_digest)):
             raise WorkflowError("WORKFLOW_REQUEST_CONFLICT")
         return await self._view(run.workflow_run_id)
 

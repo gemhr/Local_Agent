@@ -391,6 +391,7 @@ class AgentRouter:
         *,
         allow_delegation: bool = False,
         business_definition=None,
+        include_knowledge=False,
     ) -> str:
         """为指定智能体构造回答提示词。"""
         if business_definition is not None:
@@ -410,7 +411,7 @@ class AgentRouter:
         if business_definition is not None and business_definition.instructions.strip():
             lines.append(business_definition.instructions)
         lines.append(CANONICAL_SECURITY_INSTRUCTION)
-        if (
+        if include_knowledge or (
             "rag" in business_definition.capabilities
             if business_definition is not None
             else agent_id == "knowledge_expert"
@@ -419,7 +420,7 @@ class AgentRouter:
                 [
                     "你必须优先依据本地知识库信源回答。",
                     "如果用户消息包含【系统提供的参考资料】，请优先使用资料内容并在答案末尾增加“参考来源：”列表。",
-                    "参考来源格式固定为“[序号] 文件路径或来源名”。",
+                    "参考来源格式固定为“[序号] 来源名”。",
                     "当上下文包含 knowledge_retrieval_status=EMPTY 时，必须承认本次没有找到可用的本地检索证据。",
                     "不得声称没有提供的本地知识库资料支持了回答，不得编造引用或来源。",
                     "对于必须依赖本地知识库证据的问题，只能给出有界的无证据答复；不得使用通用知识补写事实。",
@@ -1180,9 +1181,11 @@ class AgentRouter:
         history = self._dedupe_current_user_message(history, user_query)
         history_groups = self._group_history(history)
 
+        include_knowledge = getattr(getattr(run_context, "data", None), "resolved_retrieval_profile_id", None) == "web-chat-knowledge"
         system_prompt = self._build_system_prompt(
             agent_id, allow_delegation=allow_delegation,
             business_definition=business_definition,
+            **({"include_knowledge": True} if include_knowledge else {}),
         )
         if prompt_identity_out is not None:
             prompt_identity_out.append(
@@ -1218,7 +1221,7 @@ class AgentRouter:
             context_items.append(record.to_context_item())
             memory_supplied += 1
 
-        if (
+        if include_knowledge or (
             "rag" in business_definition.capabilities
             if business_definition is not None
             else agent_id == "knowledge_expert"
@@ -1269,7 +1272,8 @@ class AgentRouter:
                         chunk.text,
                         max(1, 600 - index),
                         now,
-                        source_ref=chunk.citation.display_label,
+                        source_ref=(chunk.citation.display_label.replace("\\", "/").rsplit("/", 1)[-1]
+                                    if include_knowledge else chunk.citation.display_label),
                         citation_id=chunk.citation.citation_id,
                         dedup_key=chunk.provenance.context_content_hash,
                         # Retriever 已完成 ranking/materialization/citation；Context
@@ -2649,10 +2653,10 @@ class AgentRouter:
                 close()
         return response
 
-    def _fixed_plan_requests(self, messages, capabilities, max_tokens, options, definition):
+    def _fixed_plan_requests(self, messages, capabilities, max_tokens, options, definition, resolved_profile=None):
         from core.runtime.model_context import assess_request
 
-        pinned = getattr(definition, "model_profile_id", "default")
+        pinned = resolved_profile or getattr(definition, "model_profile_id", "default")
         profiles = tuple(p for p in self.model_profiles if pinned in {"default", p.profile_id.value})
         if not profiles or all(max_tokens > p.max_output_tokens for p in profiles):
             raise ModelSelectionError("no_profile_satisfies_constraints", missing_capabilities=("output_limit",))
@@ -2783,7 +2787,8 @@ class AgentRouter:
         candidate_inputs = None
         if getattr(run_context, "execution_policy", None) not in {"durable-agent-loop.v1", "durable-agent-loop.v2"}:
             profiles, fixed_requests = self._fixed_plan_requests(
-                messages, capability_requirements, max_tokens, generation_options, business_definition)
+                messages, capability_requirements, max_tokens, generation_options, business_definition,
+                run_context.data.resolved_model_profile_id if str(getattr(run_context, "session_id", "")).startswith("web-chat-") else None)
             candidate_inputs = {profile_id: request[0] for profile_id, request in fixed_requests.items()}
             smallest_input = min(candidate_inputs.values())
             final_context_requirements = replace(final_context_requirements,

@@ -81,11 +81,12 @@ class WorkflowRepository:
             WorkflowRunRow.request_id == request_id,
         ))
 
-    async def create(self, principal, request_id, definition, digest, *, handoff_input=None, space_id=None, repair_baseline=None):
+    async def create(self, principal, request_id, definition, digest, *, handoff_input=None, space_id=None,
+                     repair_baseline=None, manage=False, evaluation_link=None):
         async with self.database.transaction() as session:
             await lock_run_scope(session, f"workflow-request:{principal.tenant_id}:{principal.user_id}:{request_id}")
             if space_id is not None:
-                await WorkspaceService.require_write_access_in_session(session, principal, space_id)
+                await WorkspaceService.require_write_access_in_session(session, principal, space_id, manage=manage)
             prior = await self._find_request(session, principal, request_id)
             if prior is not None:
                 return prior, False
@@ -112,6 +113,7 @@ class WorkflowRepository:
                 definition_digest=digest, tenant_id=principal.tenant_id, owner_user_id=principal.user_id,
                 space_id=space_id,
                 request_id=request_id, handoff_input=handoff_input, approval_phase=definition.approval_phase,
+                evaluation_link=evaluation_link,
                 repair_baseline=repair_baseline,
                 status="PENDING", current_step=0, cancel_requested=False,
             )

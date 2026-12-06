@@ -985,6 +985,13 @@ class Settings:
     rag_cache_ttl_jitter_seconds: int = 10
     rag_cache_max_value_bytes: int = 262144
     rate_limit_enabled: bool = True
+    session_idle_timeout_seconds: int = 120
+    workspace_shared_kb: bool = False
+    workspace_evaluation_origin: str = ""
+    workspace_evaluation_signing_key: str = field(default="", repr=False)
+    workspace_evaluation_bindings_file: str = ""
+    workspace_evaluation_worker_key: str = field(default="", repr=False)
+    workspace_evaluation_runtime_revision: str = ""
     rate_limit_capacity: int = 30
     rate_limit_refill_rate: float = 1.0
     # Kafka transport（WP5）；仅 publisher/worker 建立网络连接。
@@ -1748,6 +1755,13 @@ class Settings:
             rag_cache_ttl_jitter_seconds=_env_strict_int("LOCAL_AGENT_RAG_CACHE_TTL_JITTER_SECONDS", 10, minimum=0),
             rag_cache_max_value_bytes=_env_strict_int("LOCAL_AGENT_RAG_CACHE_MAX_VALUE_BYTES", 262144, minimum=1),
             rate_limit_enabled=_env_strict_bool("LOCAL_AGENT_RATE_LIMIT_ENABLED", True),
+            session_idle_timeout_seconds=_env_strict_int("LOCAL_AGENT_SESSION_IDLE_TIMEOUT_SECONDS", 120, minimum=1),
+            workspace_shared_kb=_env_strict_bool("LOCAL_AGENT_WORKSPACE_SHARED_KB", False),
+            workspace_evaluation_origin=os.getenv("LOCAL_AGENT_EVALUATION_ORIGIN", ""),
+            workspace_evaluation_signing_key=os.getenv("LOCAL_AGENT_EVALUATION_SIGNING_KEY", ""),
+            workspace_evaluation_bindings_file=os.getenv("LOCAL_AGENT_EVALUATION_BINDINGS_FILE", ""),
+            workspace_evaluation_worker_key=os.getenv("LOCAL_AGENT_WORKSPACE_EVALUATION_WORKER_KEY", ""),
+            workspace_evaluation_runtime_revision=os.getenv("LOCAL_AGENT_WORKSPACE_EVALUATION_RUNTIME_REVISION", ""),
             rate_limit_capacity=_env_strict_int("LOCAL_AGENT_RATE_LIMIT_CAPACITY", 30, minimum=1),
             rate_limit_refill_rate=_env_strict_float("LOCAL_AGENT_RATE_LIMIT_REFILL_RATE", 1.0, positive=True),
             kafka_enabled=kafka_enabled,

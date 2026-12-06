@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import replace
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -20,6 +21,8 @@ from core.runtime.model_invocation import ModelAdapterResponse
 from core.settings import Settings
 from core.workspace.configuration import WorkspaceConfiguration
 from core.workspace.contracts import AgentTask, WorkflowCopy, WorkflowEdit
+from core.workspace.evaluation_execution import ExecutionSelection, WorkerCommand, _workflow_execution, freeze_target
+from core.workspace.evaluation_http import EvaluationCreate
 from core.workspace.service import WorkspaceService
 from core.workspace.tasks import WorkspaceTasks
 from tests.test_dsh_runtime_adapter import ScriptedHost
@@ -32,6 +35,64 @@ from tests.test_workflow_execution import _setup as setup_text, _when
 
 
 TEMPLATES = {item.workflow_id: item for item in BUSINESS_REGISTRATION_BUNDLE.workflows}
+
+
+@pytest.mark.asyncio
+async def test_evaluation_frozen_workflow_replays_the_same_published_run(clean_database, tmp_path, monkeypatch):
+    calls = []
+
+    async def upstream(request):
+        if request.url.path == "/session":
+            return httpx.Response(200, json={"id": "ses_workspace", "directory": instance.workspace})
+        body = json.loads(request.content)
+        calls.append(body["parts"][0]["text"])
+        return httpx.Response(200, json=_assistant("ses_workspace", body["messageID"], "external done"))
+
+    owner, app, services, _, adapter, instance, _, build, _, supervisor, authz = await setup_text(
+        clean_database, tmp_path, upstream, capacity=1,
+    )
+    workflow = build()
+    config = WorkspaceConfiguration(clean_database, app, workflow, TEMPLATES)
+    spaces = WorkspaceService(clean_database)
+    space = (await spaces.create_team(owner, "Evaluation workflow")).space.id
+    draft = await config.copy_workflow(owner, space, WorkflowCopy(template_id="runtime_handoff", template_version="1", name="Text"))
+    await config.save_workflow(owner, space, draft["id"], WorkflowEdit(
+        expected_revision=1, name="Published", runtime_instance_id=instance.instance_id,
+        external_instruction="frozen external text", native_instruction="frozen native text",
+    ))
+    release = await config.publish(owner, space, draft["id"], 2)
+    monkeypatch.setenv("LOCAL_AGENT_WORKSPACE_EVALUATION_WORKER_KEY", "x" * 32)
+    state = SimpleNamespace(workflow_service=workflow, workspace_service=spaces, agent_application_service=app,
+                            workspace_evaluation_settings=Settings.load())
+    binding = SimpleNamespace(space=space, project=uuid4(), tenant=owner.tenant_id)
+    selected = ExecutionSelection(kind="WORKFLOW", id=draft["id"], version="1", runtime="WORKFLOW_TEXT")
+    evaluation = EvaluationCreate(request_id=uuid4(), dataset={"entity_id": uuid4(), "version": "v1"},
+                                  profile="test", execution=selected)
+    frozen = await freeze_target(state, SimpleNamespace(secret=b"x" * 32), binding, owner, selected, evaluation)
+    assert frozen["definition_digest"] == release["versions"][0]["definition_digest"]
+    command = WorkerCommand(config=frozen, run=uuid4(), attempt=uuid4(), project=binding.project,
+                            case=uuid4(), case_version="v1", timeout_seconds=45, query="WORKFLOW_FIXED_INPUT")
+    try:
+        assert (await _workflow_execution(state, owner, space, command))["status"] == "PENDING"
+        async with asyncio.timeout(10):
+            while (result := await _workflow_execution(state, owner, space, command))["status"] == "PENDING":
+                await asyncio.sleep(.05)
+        assert result["status"] == "SUCCEEDED" and result["answer"] == "native result"
+        assert result["workflow_run_id"] and result["platform_run_id"] != str(command.attempt)
+        assert calls == ["frozen external text"]
+        for changed in ({"run": uuid4()}, {"case": uuid4()}, {"case_version": "v2"}):
+            with pytest.raises(AuthError, match="WORKSPACE_EVALUATION_GRANT_DENIED"):
+                await _workflow_execution(state, owner, space, command.model_copy(update=changed))
+        with pytest.raises(WorkflowError, match="WORKFLOW_REQUEST_CONFLICT"):
+            await workflow.create(owner, draft["id"], command.attempt, "1", space_id=space)
+        ordinary_attempt = uuid4()
+        await workflow.create(owner, draft["id"], ordinary_attempt, "1", space_id=space)
+        with pytest.raises(AuthError, match="WORKSPACE_EVALUATION_GRANT_DENIED"):
+            await _workflow_execution(state, owner, space, command.model_copy(update={"attempt": ordinary_attempt}))
+    finally:
+        await workflow.close()
+        await supervisor.close()
+        await adapter.close()
 
 
 def mount(monkeypatch, database, authz, app, supervisor, gate, workflow):

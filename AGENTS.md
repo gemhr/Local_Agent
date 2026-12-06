@@ -3,7 +3,7 @@
 ## 1. 适用范围与长期目标
 
 - 本文件适用于仓库根目录及其全部子目录；更深层的 `AGENTS.md` 只可补充局部规则，不得静默推翻本文件的项目级边界。
-- LocalAgent 是 Python 3.12 的本地 AI Agent 工程：`main.py` 提供 PyQt6 客户端，`server.py` 提供 FastAPI 后端；当前主线围绕 Coordinated Runtime、RAG、Memory、Evaluation、Tool Runtime、HITL、MCP 以及后续后端/分布式基础设施持续演进。
+- LocalAgent 是 Python 3.12 的本地 AI Agent 工程：`web/` 提供唯一正式用户工作台，`server.py` 提供 FastAPI 后端；当前主线围绕 Coordinated Runtime、RAG、Memory、Evaluation、Tool Runtime、HITL、MCP 以及后续后端/分布式基础设施持续演进。
 - 本文件只保存跨 Stage 长期有效的工程规则。阶段计划、单个 WP、临时测试数量、一次性结论和某轮 Gate 结果写入对应 Handoff / 阶段文档，不写入本文件。
 - 当前用户任务可以明确授权架构调整、Owner/Contract 变更、重构或破坏性修改；不得因为历史实现、旧测试或兼容成本自行缩小已授权 Scope。
 - 默认目标优先级：正确完成当前任务 > 真实可运行/可测试 > Architecture / Owner / Contract 清晰 > Production Awareness > 历史兼容与改动体量。
@@ -25,7 +25,6 @@
 
 | 路径 | 长期职责 |
 | --- | --- |
-| `main.py` | PyQt6 桌面客户端入口 |
 | `server.py` | FastAPI 后端入口和生产 Composition Root（当前以 `lifespan()` 为主） |
 | `core/settings.py` | Settings 与环境变量加载 |
 | `core/agent_router.py` | Agent、工具、RAG 等应用路由 |
@@ -36,7 +35,7 @@
 | `core/runtime/` | 状态、计划、调度、执行、事件、Journal、Snapshot、恢复、可观测性和生命周期 |
 | `tools/` | Local Tool 及 Tool Registry / Adapter 相关实现 |
 | `mcp/` | MCP 外部 Tool Provider / Client 集成边界；MCP 不成为 Runtime Safety Authority |
-| `ui/` | 桌面界面组件 |
+| `web/` | React 工作台与浏览器交互 |
 | `tests/` | 当前有效 pytest 主测试树 |
 | `scripts/` | 运维、数据准备、知识库及工程辅助脚本 |
 | `docs/runtime/` | 当前 Runtime 正式架构/合同/Runbook 文档 |
@@ -58,7 +57,7 @@
 ```powershell
 uv sync
 uv run python server.py
-uv run python main.py
+npm --prefix web run build
 ```
 
 配置新增或变更时，应同步当前有效配置文档和相应 failure-behavior 测试；不得假设历史 `Settings` 结构永久冻结。
@@ -215,7 +214,7 @@ COMPATIBILITY_REQUIRED = YES/NO
 uv run python -m pytest tests/<target>.py -q
 uv run python -m pytest --collect-only -q
 uv run python -m pytest -q
-uv run python -m compileall main.py server.py core tests
+uv run python -m compileall server.py core tests
 git diff --check
 ```
 

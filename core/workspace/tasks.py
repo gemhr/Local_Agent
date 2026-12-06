@@ -1,5 +1,6 @@
 """工作台任务接纳，复用现有 Run producer 与 WorkflowService。"""
 
+from dataclasses import replace
 from functools import partial
 from uuid import UUID, uuid4
 
@@ -74,16 +75,17 @@ class WorkspaceTasks:
             "space_id": space_id, "detail_url": f"/api/v1/workflow-runs/{run_id}",
         }
 
-    async def launch_agent(self, principal, space_id, payload):
+    async def launch_agent(self, principal, space_id, payload, *, evaluation=None):
         request_digest = canonical_payload_digest({
             "space_id": str(space_id), **payload.model_dump(mode="json"),
+            **({"evaluation": evaluation} if evaluation is not None else {}),
         })
         slot = None
         stream = None
         try:
             async with self.database.transaction() as session:
                 await lock_run_scope(session, f"workspace-agent:{principal.tenant_id}:{principal.user_id}:{payload.request_id}")
-                await WorkspaceService.require_write_access_in_session(session, principal, space_id)
+                await WorkspaceService.require_write_access_in_session(session, principal, space_id, manage=evaluation is not None)
                 prior = await session.scalar(select(WorkspaceAgentSubmissionRow).where(
                     WorkspaceAgentSubmissionRow.tenant_id == principal.tenant_id,
                     WorkspaceAgentSubmissionRow.owner_user_id == principal.user_id,
@@ -101,6 +103,16 @@ class WorkspaceTasks:
                     request, configuration = await self._resolve_agent(session, principal, space_id, payload)
                 except AgentApplicationError as exc:
                     raise WorkspaceError(exc.error_code, 422, exc.safe_message) from None
+                if evaluation is not None:
+                    expected = evaluation["definition_digest"]
+                    actual = canonical_payload_digest(configuration.get("agent_config") or {
+                        "agent_id": configuration["agent_id"], "agent_version": configuration["agent_version"],
+                    })
+                    if expected != actual:
+                        raise WorkspaceError("EVALUATION_TARGET_DRIFT", 409, "已冻结的 Agent 修订不可执行")
+                    attempt_id = str(payload.request_id)
+                    request = replace(request, run_id=attempt_id, session_id=attempt_id)
+                    configuration["evaluation"] = evaluation
                 slot = await self.supervisor.try_acquire_slot()
                 if slot is None:
                     raise WorkspaceError("WORKSPACE_RUNTIME_BUSY", 503, "Runtime capacity is full. Retry this request.")
@@ -121,6 +133,8 @@ class WorkspaceTasks:
             if not self.admission_gate.accepts_new_runs:
                 raise WorkspaceError("RUNTIME_SHUTTING_DOWN", 503, "Runtime is shutting down.")
             options = {}
+            if evaluation is not None:
+                options["ordinary_chat"] = True
             if "runtime_target_id" in configuration:
                 options["before_dispatch"] = partial(
                     self.runtime_bindings.require_dispatch, principal=principal, space_id=space_id,

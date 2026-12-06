@@ -487,7 +487,7 @@ async def test_cross_instance_authenticated_http_continues_production_tool_chain
         "complex_workflow_simulator",
         tool_args,
     )
-    router._plan_tool_call = lambda _messages, _agent_id, _run_context=None: (
+    router._plan_tool_call = lambda *_args, **_kwargs: (
         "complex_workflow_simulator",
         tool_args,
     )

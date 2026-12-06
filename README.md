@@ -1,13 +1,13 @@
 # LocalAgent
 
-LocalAgent 是一个本地桌面智能体项目。PyQt6 客户端通过 FastAPI 后端进行流式对话；后端组合本地或远程 LLM、RAG 知识库、PostgreSQL Memory、本地工具，以及默认启用的 Coordinated Runtime。
+LocalAgent 提供 AgentCore Web 工作台作为正式用户入口。FastAPI 后端提供流式对话、工作台任务和评测接入；后端组合本地或远程 LLM、RAG 知识库、PostgreSQL Memory、本地工具，以及默认启用的 Coordinated Runtime。
 
 > **安全提示**：API Key、Cookie、真实内网端点和用户私有绝对路径只能保存在环境变量或本机未提交配置中，不得写入仓库、日志、截图或运行证据。
 
 ## 1. 当前架构
 
 ```text
-PyQt6 client (main.py)
+AgentCore Web Workspace (web/)
   → POST /api/chat
 FastAPI application (server.py::lifespan)
   → ChatService / AgentRouter
@@ -136,25 +136,11 @@ uv run python server.py
 
 Hybrid 当前为 eager loading：本地或远程装配失败都会使启动失败，不会自动退化为 local-only 或 remote-only。运行中的模型 fallback 仍必须遵守 `ModelRoutingPolicy`；partial output、安全失败或证据发布失败等情形不会透明 fallback。
 
-### 4.4 启动桌面端
+### 4.4 启动 Web 工作台
 
-后端启动后，在能访问相同配置的 PowerShell 中运行：
+先在 `web/` 运行 `npm run build`，再由 FastAPI 提供生产资源。后端就绪后访问 `http://127.0.0.1:8000/workspace/`。开发时也可以在 `web/` 运行 `npm run dev`。
 
-```powershell
-uv run python main.py
-```
-
-后端默认监听 `http://127.0.0.1:8000`。桌面端默认使用 `LOCAL_AGENT_API_BASE_URL` 连接；跨机器部署时该地址必须是客户端实际可达的地址。
-
-也可以仅启动后端：
-
-```powershell
-uv run uvicorn server:app --host 127.0.0.1 --port 8000
-```
-
-### 4.5 部署边界
-
-当前支持 Windows Native、Docker Compose 与 Kubernetes backend 部署。API Runtime 仍固定单 active replica，禁止 `uvicorn --workers N`、gunicorn 或 API 多副本；Publisher/Worker 可依赖 PostgreSQL claim/lease/fencing 与 Kafka consumer group 横向重叠运行。完整边界见 `docs/runtime/runtime_deployment_runbook.md`。
+完整的 PostgreSQL、Redis、AgentCore、Go API、Go Worker 与 Runtime 启动步骤见 [统一工作台部署](docs/runtime/workspace_deployment.md)。
 
 ## 5. 关键配置
 
@@ -168,7 +154,7 @@ uv run uvicorn server:app --host 127.0.0.1 --port 8000
 | `LOCAL_AGENT_MODEL_MAX_TOKENS` | remote-only balanced=`4096`；local/hybrid balanced=`1024` | 显式值优先；remote-only 的 fast/balanced/deep 默认分别为 `2048/4096/8192` |
 | `LOCAL_AGENT_API_HOST` / `LOCAL_AGENT_API_PORT` | `127.0.0.1` / `8000` | 后端监听地址与端口 |
 | `LOCAL_AGENT_TOOL_ALLOWED_READ_ROOTS` | `LOCAL`=项目根；`TEST`=空；`PRODUCTION`=必填 | `;` 分隔的 existing Windows 本地目录；`list_files` / `analyze_excel` 只允许读取 canonical root 内资源 |
-| `LOCAL_AGENT_API_BASE_URL` | 由 host/port 派生 | 桌面端访问后端的根地址（client-only） |
+| `LOCAL_AGENT_API_BASE_URL` | 由 host/port 派生 | 开发客户端及本地自动化 API 地址 |
 | `LOCAL_AGENT_REMOTE_API_BASE_URL` | 空 | `remote` / `hybrid` 的 SERVER role 必填；PRODUCTION 必须 HTTPS |
 | `LOCAL_AGENT_REMOTE_API_KEY` | 空 | 仅在非空时发送 Bearer Authorization |
 | `LOCAL_AGENT_REMOTE_MODEL_NAME` | `deepseek-flash` | Provider model identifier；其他 Provider 必须显式覆盖 |
@@ -304,7 +290,7 @@ uv run python -m pytest --collect-only -q
 uv run python -m pytest -q
 
 # 语法与 Diff 检查
-uv run python -m compileall main.py server.py core tests
+uv run python -m compileall server.py core tests
 git diff --check
 ```
 

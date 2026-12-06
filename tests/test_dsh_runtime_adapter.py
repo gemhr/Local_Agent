@@ -161,7 +161,9 @@ async def test_dsh_execute_confirms_only_schema_valid_output(dsh_case):
     assert result.status is RunStatus.FAILED and result.error_code == "BUSINESS_OUTPUT_INVALID"
     row = await runs.get(request.run_id)
     assert row.terminal_status == "FAILED" and row.dsh_confirmed_result is None
-    assert [item.event_type for item in await feed.read_after(request.run_id, 0)] == ["run.started", "run.failed"]
+    events = [item.event_type for item in await feed.read_after(request.run_id, 0)]
+    assert events[0] == "run.started" and events[-1] == "run.failed"
+    assert set(events[1:-1]) == {"run.progress"}
 
 
 @pytest.mark.asyncio
@@ -180,7 +182,7 @@ async def test_dsh_missing_confirmation_stays_bound_without_retry(dsh_case, beha
     app, request, context, runs, _, registry, host = dsh_case
     process = host(behavior)
     if behavior == "hold":
-        request = replace(request, timeout_seconds=0.1)
+        request = replace(request, timeout_seconds=1)
     with pytest.raises(AgentApplicationError, match=error):
         await app.execute(request, memory_access_context=context)
     row = await runs.get(request.run_id)

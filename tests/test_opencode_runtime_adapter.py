@@ -245,6 +245,7 @@ def test_settings_resolve_instance_secret_and_fail_closed(monkeypatch, tmp_path)
     entry = asdict(instance)
     entry.pop("password")
     entry.pop("allowed_principals")
+    entry["workspace_spaces"] = sorted(map(str, instance.workspace_spaces))
     entry["password_env"] = "OPENCODE_TEST_HTTP_PASSWORD"
     monkeypatch.setenv("LOCAL_AGENT_OPENCODE_INSTANCES", json.dumps([entry]))
     monkeypatch.delenv(entry["password_env"], raising=False)

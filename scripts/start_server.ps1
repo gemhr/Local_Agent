@@ -10,7 +10,7 @@
 #   - 不构造 Runtime 资源
 #   - 不注册第二 signal owner（uvicorn 是 signal owner）
 #   - 不启动 multi-worker / multi-process
-#   - 不自动启动 Client（Client 由 operator 手动执行 uv run python main.py）
+#   - 先构建 web/dist，用户从 /workspace/ 打开正式工作台
 #
 # 配置注入只通过进程环境变量（由 operator / 企业 process host 提供），
 # 本脚本不读取、不解析、不写入任何配置值。

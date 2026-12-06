@@ -15,7 +15,8 @@ from core.persistence.database import Database
 from core.persistence.models import ClientDeliveryEventRow
 from core.runtime.events import (
     CancellationPayload, ErrorPayload, OutputDeltaPayload, RunCompletedPayload,
-    RuntimeEvent, RuntimeEventType, ToolApprovalRequestedPayload,
+    RuntimeEvent, RuntimeEventType, ToolApprovalDecidedPayload, ToolApprovalRequestedPayload, ToolStartedPayload, ToolCompletedPayload,
+    RetrievalCompletedPayload,
 )
 from core.runtime.business_output_schema import schema_matches
 
@@ -83,7 +84,21 @@ def project_client_event(event: RuntimeEvent) -> ClientDeliveryEvent | None:
             "approval_id": event.payload.approval_id,
             "tool_name": event.payload.tool_name,
             "risk_level": event.payload.risk_level,
+            "invocation_binding_digest": event.payload.invocation_binding_digest,
         }
+    elif event.event_type is RuntimeEventType.TOOL_APPROVAL_DECIDED:
+        assert isinstance(event.payload, ToolApprovalDecidedPayload)
+        event_type, payload = "approval.decided", {
+            "approval_id": event.payload.approval_id, "status": event.payload.decision_status,
+        }
+    elif event.event_type in {RuntimeEventType.TOOL_STARTED, RuntimeEventType.TOOL_COMPLETED}:
+        assert isinstance(event.payload, (ToolStartedPayload, ToolCompletedPayload))
+        event_type = "tool.started" if event.event_type is RuntimeEventType.TOOL_STARTED else "tool.completed"
+        payload = {"tool_name": event.payload.tool_name}
+    elif event.event_type is RuntimeEventType.RETRIEVAL_COMPLETED:
+        assert isinstance(event.payload, RetrievalCompletedPayload)
+        event_type = "retrieval.completed"
+        payload = {"citation_count": event.payload.citation_count, "status": event.payload.status}
     else:
         return None
     return ClientDeliveryEvent(

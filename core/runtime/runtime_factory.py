@@ -743,8 +743,11 @@ class CoordinatedRuntimeFactory:
         memory_access_context: MemoryAccessContext | None = None,
         require_new_run: bool = False,
         workflow_dispatch_token: str | None = None,
+        ordinary_chat: bool = False,
+        chat_model_profile: str | None = None,
+        chat_use_knowledge: bool = False,
     ) -> CoordinatedRunScope:
-        """默认 Coordinated 入口：始终经过动态 PlanResolver。"""
+        """普通聊天使用信任入口选择的单 Agent 计划，其余沿用动态规划。"""
         return await self._create_run_scope(
             agent_id,
             query,
@@ -763,6 +766,9 @@ class CoordinatedRuntimeFactory:
             workflow_id=workflow_id,
             workflow_version=workflow_version,
             static_plan=None,
+            ordinary_chat=ordinary_chat,
+            chat_model_profile=chat_model_profile,
+            chat_use_knowledge=chat_use_knowledge,
             execution_policy=execution_policy,
             loop_policy=loop_policy,
             loop_correlation=loop_correlation,
@@ -899,6 +905,14 @@ class CoordinatedRuntimeFactory:
             "resolved_retrieval_profile_id": definition.retrieval_profile_id or "NONE",
             "resolved_memory_profile_id": definition.memory_profile_id or "NONE",
         }
+        recorded_profile = resume_input.get("resolved_model_profile_id")
+        if (str(resume_input.get("session_id")).startswith("web-chat-")
+                and definition.model_profile_id == "default"
+                and recorded_profile in {profile.profile_id.value for profile in self._router.model_profiles}):
+            expected_provider_identity["resolved_model_profile_id"] = recorded_profile
+        if (str(resume_input.get("session_id")).startswith("web-chat-")
+                and resume_input.get("resolved_retrieval_profile_id") == "web-chat-knowledge"):
+            expected_provider_identity["resolved_retrieval_profile_id"] = "web-chat-knowledge"
         for key, actual in expected_provider_identity.items():
             if resume_input.get(key) != actual:
                 raise ValueError(f"Recovery {key} mismatch")
@@ -1020,6 +1034,9 @@ class CoordinatedRuntimeFactory:
         fault_controller: FaultInjectionController | None,
         episodic_evaluation_observer=None,
         static_plan: Plan | None,
+        ordinary_chat: bool = False,
+        chat_model_profile: str | None = None,
+        chat_use_knowledge: bool = False,
         evaluation_plan_resolver=None,
         project_identity: ProjectIdentity | None = None,
         project_grants: tuple[ProjectMemoryGrant, ...] = (),
@@ -1147,8 +1164,8 @@ class CoordinatedRuntimeFactory:
                     workflow_id=resolved_workflow_id,
                     workflow_version=resolved_workflow_version,
                     toolset_identity=registration.toolset_identity,
-                    resolved_model_profile_id=definition.model_profile_id,
-                    resolved_retrieval_profile_id=definition.retrieval_profile_id or "NONE",
+                    resolved_model_profile_id=chat_model_profile or definition.model_profile_id,
+                    resolved_retrieval_profile_id="web-chat-knowledge" if chat_use_knowledge else (definition.retrieval_profile_id or "NONE"),
                     resolved_memory_profile_id=definition.memory_profile_id or "NONE",
                 )
             durable_control = self._services.durable_run_control
@@ -1518,6 +1535,7 @@ class CoordinatedRuntimeFactory:
                     self._agent_registry,
                     PlanCompiler(self._agent_registry, compile_config),
                     planning_model,
+                    direct_only=ordinary_chat,
                 )
                 coordinator = RunCoordinator.for_dynamic_resolver(
                     run_context=run_context,

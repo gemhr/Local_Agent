@@ -349,6 +349,11 @@ class ObjectAuthorizationService:
                 )
                 if required_scope is not None:
                     raise AuthError(AUTHORIZATION_FORBIDDEN, 403)
+                if object_type == "RUN" and principal.user_id != row.owner_user_id and share_workspace_read:
+                    from core.persistence.models import WorkspaceChatTurnRow
+
+                    if await session.get(WorkspaceChatTurnRow, object_id) is not None:
+                        raise AuthError(AUTHORIZATION_OBJECT_NOT_OWNED, 404)
                 if action is AuthorizationAction.APPROVE and object_type == "WORKFLOW_RUN":
                     if access.role not in {"OWNER", "ADMIN"}:
                         raise AuthError(AUTHORIZATION_FORBIDDEN, 403)

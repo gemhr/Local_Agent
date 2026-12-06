@@ -10,7 +10,7 @@ PRODUCTION 的 `LOCAL_AGENT_API_HOST` 必须是 numeric loopback（IPv4 `127.0.0
 
 ## Configuration Source
 
-唯一项目级来源是 `core.settings.Settings.load()`。仓库根目录提供 `.env.example` 作为配置名称/模板文档，**Application 不自动加载该文件**（不存在 dotenv loader）；operator 可将其内容复制为 PowerShell 环境变量模板。环境变量在 `server.py`/`main.py` import/进程启动时读取，运行中的请求不动态重载，因此下表均为 `restart_required=yes`。
+唯一项目级来源是 `core.settings.Settings.load()`。仓库根目录提供 `.env.example` 作为配置名称/模板文档，**Application 不自动加载该文件**（不存在 dotenv loader）；operator 可将其内容复制为 PowerShell 环境变量模板。环境变量在 `server.py` import/进程启动时读取，运行中的请求不动态重载，因此下表均为 `restart_required=yes`。
 
 Runtime mode 配置已经删除：生产只存在 `COORDINATED` 路径，不再提供旧 Runtime 切换或跨 Runtime fallback。
 
@@ -49,7 +49,7 @@ Environment Profile 只管理少量字段的默认值；Model Profile 只管理 
 | `LOCAL_AGENT_REMOTE_TIMEOUT_SECONDS` | HTTP transport | int seconds | `120` | integer ≥1 | no | APPLICATION_SCOPE | yes | internal config | 越界显式值在 Settings 期 fail closed（不进入 requests） | `120` |
 | `LOCAL_AGENT_REMOTE_VERIFY_TLS` | HTTP transport | strict bool | profile-derived：LOCAL=`0`、TEST=`1`、PRODUCTION=`1` | `1`,`0`,`true`,`false` | no | APPLICATION_SCOPE | yes | security critical | 非法显式值 fail closed；PRODUCTION 显式关闭为 security policy failure | `1` |
 | `LOCAL_AGENT_REMOTE_TRUST_ENV` | HTTP transport | strict bool | profile-derived：LOCAL=`1`、TEST=`0`、PRODUCTION=`0` | `1`,`0`,`true`,`false` | no | APPLICATION_SCOPE | yes | security critical | 非法显式值 fail closed；决定 Server → Remote LLM `httpx.AsyncClient` 是否继承系统 proxy | `0` |
-| `LOCAL_AGENT_CLIENT_TRUST_ENV` | HTTP transport | strict bool | `1`（所有 Profile 一致） | `1`,`0`,`true`,`false` | no | APPLICATION_SCOPE | yes | security critical | 非法显式值 fail closed；决定 Desktop Client → LocalAgent Server Session 是否继承系统 proxy；与 `LOCAL_AGENT_REMOTE_TRUST_ENV` 完全独立 | `1` |
+| `LOCAL_AGENT_CLIENT_TRUST_ENV` | HTTP transport | strict bool | `1`（所有 Profile 一致） | `1`,`0`,`true`,`false` | no | APPLICATION_SCOPE | yes | security critical | 非法显式值 fail closed；兼容历史配置，Web 不消费；与 `LOCAL_AGENT_REMOTE_TRUST_ENV` 完全独立 | `1` |
 | `LOCAL_AGENT_REMOTE_ENABLE_THINKING` | HTTP payload | strict bool | `0` | `1`,`0`,`true`,`false` | no | APPLICATION_SCOPE | yes | internal config | 非法显式值 fail closed | `0` |
 | `LOCAL_AGENT_REMOTE_CONTEXT_WINDOW` | model profile | int | 官方 DeepSeek Flash/Pro 为 `1000000`，兼容代理和其他模型为保守的 `8192` | positive practical window；按部署的模型能力配置 | no | APPLICATION_SCOPE | yes | internal config | routing/capacity mismatch | `1000000` |
 | `LOCAL_AGENT_LOCAL_FIXED_CALL_COST_UNITS` | ModelCostProfile | int | `1` | integer ≥0 | no | APPLICATION_SCOPE | yes | public-safe count | 越界显式值 fail closed | `1` |
@@ -249,7 +249,7 @@ Model routing/retry/fallback 属于 Runtime policy；HTTP transport、本地模�
 
 ### Client HTTP Proxy Governance
 
-`LOCAL_AGENT_CLIENT_TRUST_ENV` 显式控制 **Desktop Client → LocalAgent Server 的所有 Client HTTP Session** 的 `requests.Session.trust_env`，覆盖聊天（`/api/chat`）、历史分页（`/api/history`）、搜索（`/api/search`）、取消（`/api/runtime/runs/{run_id}/cancel`）与记忆管理（`/api/memory`）五类传输。它属于 Client process 的 Application Scope 配置，由 `main.py` 在进程启动时通过唯一一次 `Settings.load()` 快照消费；消费链为 `Settings → main.py startup snapshot → ChatPanel plumbing → MemoryManagerDialog → Session.trust_env`，全部 Session 显式使用已解析值，不重新读 env。默认 `True` 保持 requests 既有行为；与 `LOCAL_AGENT_REMOTE_TRUST_ENV` 完全独立，修改其中一个不得改变另一个（两个 transport scope：Server → Remote LLM 与 Desktop Client → LocalAgent Server）。
+浏览器网络传输由浏览器配置管理。历史 `LOCAL_AGENT_CLIENT_TRUST_ENV` 不参与 Web 请求，Go BFF 固定直连受控上游。
 
 默认 Coordinated factory 的 Parallel policy 为 `max_concurrency=2`（当前 typed multi-step 真实全局并发上限；`ParallelExecutor` 构造默认值 `1` 在生产调用链中被 policy 覆盖，属于 WP2 命名清理范围）。Blocking executor 容量由 `LOCAL_AGENT_BLOCKING_MAX_WORKERS`/`LOCAL_AGENT_BLOCKING_MAX_PENDING_TASKS` 配置，三个 lifespan executor 统一使用同一 application 默认值。
 
@@ -620,3 +620,17 @@ Workspace 从 `/api/v1/spaces/{space_id}/runtime-bindings` 读取批准目标与
 DSH Workspace 创建任务应使用绑定 ID 作为 `runtime_instance_id`，应用内部仍使用固定目标 ID。新任务冻结绑定、目标修订、实际执行摘要、能力、用途和检查对应卷代次。卷被替换、目标修订变化、授权撤销、禁用或解除都阻止未取得派发资格的任务。已派发 Run 沿原生命周期完成，历史 Run READ 独立于当前绑定。
 
 发布 `dsh_ci_artifact_review` 前设置 `LOCAL_AGENT_DSH_WORKFLOW_ARTIFACT_ROOT` 为 AgentCore 独占、已创建的本机绝对目录。保持该目录及文件身份供后续审批和 Resume 使用。发布配置沿现有 Workspace Workflow API 选择已启用的 DSH 绑定。启动仍由原任务 API 提供 CI 的 Incident ID 和 Execution ID。部署侧需在该批准卷的 `input/ci-execution.json` 放置对应的授权输入。产物源固定为 `out/<workflow_run_id>-ci-execution.json`，平台按既有 `workflow-runs/<workflow_run_id>/ci-execution.json` 冻结实际字节。
+### Workspace 普通聊天
+
+`LOCAL_AGENT_SESSION_IDLE_TIMEOUT_SECONDS` 为正整数，默认 120 秒。聊天只对持有原 Session 的当前有效 Space 成员开放。列表、创建、状态、提交、活动保护和唤醒位于 `/api/v1/spaces/{space_id}/chat-sessions`。消息提交接受客户端生成的 Run UUID，客户端用同一 UUID 查证不确定的提交。普通聊天复用 Native 的受信直接计划、持久 Run、Conversation Memory 和 Client Feed。
+
+只在最近一轮成功且 Run 已关闭后计算惰性挂起，期限为确认完成时间与最近有效活动时间的较晚值加配置时长。输入活动节流更新，普通读取、心跳与 SSE 重连只读交互活动时间。闲置页面的计时器到点请求服务端核验，无访问时由下一次请求收口。唤醒只恢复原平台会话资格。
+## Workspace 评测中心部署
+
+AgentCore 使用 `LOCAL_AGENT_EVALUATION_ORIGIN` 连接 AgentEvalOps。生产使用 HTTPS，隔离本机可使用 IP 回环 HTTP。地址只接受 origin，禁止用户名、查询参数、子路径和重定向。
+
+- `LOCAL_AGENT_EVALUATION_SIGNING_KEY` 由部署密钥源提供，至少 32 字节。Go API 通过 `PRODUCT_WORKSPACE_SIGNING_KEY` 配置同一密钥，两端重启后完成轮换。
+- `LOCAL_AGENT_EVALUATION_BINDINGS_FILE` 指向受控 JSON 文件。顶层为 `{"bindings": [...]}`。每条包含 `tenant`、`space`、`organization`、`project` 与可选 `profiles`。同一租户对应一个 Organization，每个 Space 独占一个 Project。修改或移除映射后重启 AgentCore，已经接纳的 Go 评测继续按原生命周期执行。
+- `profiles` 以标识为键，值包含 `label` 和 `run`。受控 `run` 保存 Go 合同的 `target`、`evaluators`、`subject`，以及可选 `intent`、`retry`。浏览器只提交 profile 标识、精确 Dataset 版本与去重标识。
+- 统一用户使用 AgentCore 已验证的 UUID。评测管理员在 Go 中预先配置同一 UUID 的 HUMAN 用户、Organization 成员关系与 Project Capability。AgentCore 所有者及管理员可发起写操作，Space 成员由评测项目授予读取权限。Go 在每次操作前重新读取项目成员资格及 Capability。
+- 签名请求仅有效 25 秒，绑定目标项目、方法、请求路径和查询。写请求绑定正文摘要和幂等标识，原用户、租户和 Space 用于审计。缺少配置只禁用评测页面。当前 Go Run 没有用户取消 API。提交超时的结果为未知，使用原提交标识查询或重试。

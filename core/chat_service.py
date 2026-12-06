@@ -255,6 +255,9 @@ class ChatService:
         adaptive_route: dict | None = None,
         require_new_run: bool = False,
         workflow_dispatch_token: str | None = None,
+        ordinary_chat: bool = False,
+        chat_model_profile: str | None = None,
+        chat_use_knowledge: bool = False,
     ) -> AsyncIterator[RuntimeEvent]:
         """以 Producer Task + 单 Consumer Channel 暴露真实 Coordinated 事件流。"""
         if self._coordinated_runtime_factory is None:
@@ -281,6 +284,9 @@ class ChatService:
             require_new_run=require_new_run,
             **({"workflow_dispatch_token": workflow_dispatch_token} if workflow_dispatch_token else {}),
             **({"adaptive_route": adaptive_route} if adaptive_route is not None else {}),
+            **({"ordinary_chat": True} if ordinary_chat else {}),
+            **({"chat_model_profile": chat_model_profile} if chat_model_profile else {}),
+            **({"chat_use_knowledge": True} if chat_use_knowledge else {}),
         )
         try:
             async for event in events:
@@ -315,6 +321,9 @@ class ChatService:
         adaptive_stop_enabled=None,
         require_new_run: bool = False,
         workflow_dispatch_token: str | None = None,
+        ordinary_chat: bool = False,
+        chat_model_profile: str | None = None,
+        chat_use_knowledge: bool = False,
     ):
         factory = self._coordinated_runtime_factory
         if factory is None:
@@ -343,6 +352,9 @@ class ChatService:
                 workflow_id=workflow_id,
                 workflow_version=workflow_version,
                 **({"require_new_run": True} if require_new_run else {}),
+                **({"ordinary_chat": True} if ordinary_chat else {}),
+                **({"chat_model_profile": chat_model_profile} if chat_model_profile else {}),
+                **({"chat_use_knowledge": True} if chat_use_knowledge else {}),
                 **({"workflow_dispatch_token": workflow_dispatch_token} if workflow_dispatch_token else {}),
                 **({"adaptive_route": adaptive_route} if adaptive_route is not None else {}),
                 **({"execution_policy": execution_policy, "loop_policy": loop_policy, "loop_correlation": loop_correlation, "adaptive_stop_enabled": adaptive_stop_enabled}
@@ -394,6 +406,9 @@ class ChatService:
         adaptive_route: dict | None = None,
         require_new_run: bool = False,
         workflow_dispatch_token: str | None = None,
+        ordinary_chat: bool = False,
+        chat_model_profile: str | None = None,
+        chat_use_knowledge: bool = False,
     ) -> AsyncIterator[RuntimeEvent]:
         """Run the sole production coordinated event path through the factory.
 
@@ -417,6 +432,9 @@ class ChatService:
             workflow_id=workflow_id,
             workflow_version=workflow_version,
             require_new_run=require_new_run,
+            **({"ordinary_chat": True} if ordinary_chat else {}),
+            **({"chat_model_profile": chat_model_profile} if chat_model_profile else {}),
+            **({"chat_use_knowledge": True} if chat_use_knowledge else {}),
             **({"workflow_dispatch_token": workflow_dispatch_token} if workflow_dispatch_token else {}),
             **({"adaptive_route": adaptive_route} if adaptive_route is not None else {}),
         )

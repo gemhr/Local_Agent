@@ -3,14 +3,12 @@
 覆盖：
 1. Client HTTP Proxy Governance（`LOCAL_AGENT_CLIENT_TRUST_ENV` strict bool）。
 2. Transport Scope 分离（Client vs Remote 完全独立）。
-3. Client Session Wiring（所有真实 Client Session 显式使用 Settings 快照）。
-4. Windows Deployment Contract（single-process / packaging / secret safety /
+3. Windows Deployment Contract（single-process / packaging / secret safety /
    deployment docs 核心事实）。
 """
 
 from __future__ import annotations
 
-import ast
 import re
 from pathlib import Path
 
@@ -147,222 +145,6 @@ def test_remote_trust_env_does_not_change_client_trust_env(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Client Session Wiring — main.py + ui/ 全部 Desktop Client → Server Session
-# ---------------------------------------------------------------------------
-
-
-def _session_creation_lines(source: str) -> list[tuple[int, str]]:
-    """返回源码中所有 `requests.Session()` 创建点（行号 + 绑定名）。"""
-    tree = ast.parse(source)
-    findings: list[tuple[int, str]] = []
-
-    def is_requests_session_call(call: ast.Call) -> bool:
-        return (
-            isinstance(call.func, ast.Attribute)
-            and call.func.attr == "Session"
-            and isinstance(call.func.value, ast.Name)
-            and call.func.value.id == "requests"
-        )
-
-    def record_with_binding(node: ast.With) -> None:
-        for item in node.items:
-            if (
-                isinstance(item.context_expr, ast.Call)
-                and is_requests_session_call(item.context_expr)
-                and isinstance(item.optional_vars, ast.Name)
-            ):
-                findings.append((item.context_expr.lineno, item.optional_vars.id))
-
-    def target_binding_name(target: ast.expr) -> str | None:
-        if isinstance(target, ast.Name):
-            return target.id
-        if isinstance(target, ast.Attribute):
-            # `self.http` → "http"；`self.http` 的 value 是 Name(self) 时也认。
-            return target.attr
-        return None
-
-    def record_assign_binding(assign: ast.Assign) -> None:
-        if not isinstance(assign.value, ast.Call) or not is_requests_session_call(assign.value):
-            return
-        for target in assign.targets:
-            name = target_binding_name(target)
-            if name is not None:
-                findings.append((assign.lineno, name))
-
-    for node in ast.walk(tree):
-        # `self.http = requests.Session()` 形式
-        if isinstance(node, ast.Assign):
-            record_assign_binding(node)
-        # `with requests.Session() as session:` 形式
-        elif isinstance(node, ast.With):
-            record_with_binding(node)
-    return findings
-
-
-def _client_session_inventory() -> list[tuple[str, int, str]]:
-    """扫描 main.py + ui/ 下所有 Desktop Client → LocalAgent Server
-    `requests.Session()` 创建点，返回 (文件, 行号, 绑定名)。"""
-    inventory: list[tuple[str, int, str]] = []
-    for rel in ("main.py",):
-        source = (ROOT / rel).read_text(encoding="utf-8")
-        inventory.extend(
-            (rel, lineno, name) for lineno, name in _session_creation_lines(source)
-        )
-    for ui_rel in sorted((ROOT / "ui").glob("*.py")):
-        source = ui_rel.read_text(encoding="utf-8")
-        inventory.extend(
-            (str(ui_rel.relative_to(ROOT)).replace("\\", "/"), lineno, name)
-            for lineno, name in _session_creation_lines(source)
-        )
-    return inventory
-
-
-def _main_source() -> str:
-    return (ROOT / "main.py").read_text(encoding="utf-8")
-
-
-def test_client_session_inventory_expects_four_sessions() -> None:
-    """锁定 Desktop Client → LocalAgent Server Session 清单（main.py + ui/）：
-    当前真实数量为 4。若源码新增/移除 Session 导致数量变化，先记录
-    SESSION_INVENTORY_CHANGED，再基于真实 inventory 调整断言。"""
-    inventory = _client_session_inventory()
-    # 按 (文件, 行号) 排序，保证与源码出现顺序一致。
-    inventory = sorted(inventory, key=lambda item: (item[0], item[1]))
-    by_file: dict[str, list[str]] = {}
-    for rel, _, name in inventory:
-        by_file.setdefault(rel, []).append(name)
-    expected = {
-        "main.py": ["session", "http", "http"],
-        "ui/memory_dialog.py": ["http"],
-    }
-    # 行号顺序即源码顺序；按文件内自然顺序比较（不排序，保留真实出现顺序）。
-    assert by_file == expected, f"SESSION_INVENTORY_CHANGED: actual={by_file}"
-
-
-def test_each_main_session_sets_trust_env_from_settings_before_use() -> None:
-    """AST 验证：main.py 每个 `requests.Session()` 对象在创建后的同作用域内
-    显式赋值 `trust_env = settings.client_trust_env`。静态证据；行为证据见
-    `test_client_session_behavior_uses_settings_snapshot`。"""
-    source = _main_source()
-    assumptions = [
-        (
-            "session.trust_env = settings.client_trust_env",
-            "ApiWorker.run 流式聊天 Session",
-        ),
-        (
-            "self.http.trust_env = settings.client_trust_env",
-            "MainController 搜索/取消 Session",
-        ),
-        (
-            "http.trust_env = settings.client_trust_env",
-            "历史分页 fetch Session",
-        ),
-    ]
-    for literal, label in assumptions:
-        assert literal in source, f"missing wiring: {label} ({literal})"
-
-
-def test_memory_dialog_session_sets_trust_env_before_use() -> None:
-    """源码证据：ui/memory_dialog.py 的 Session 创建后立即设置
-    `self.http.trust_env = client_trust_env`（由 ChatPanel 从启动期快照透传）。"""
-    source = (ROOT / "ui" / "memory_dialog.py").read_text(encoding="utf-8")
-    assert "self.http.trust_env = client_trust_env" in source
-    # ui/ 不得新增第二配置读取链。
-    assert "os.getenv" not in source
-    assert "os.environ" not in source
-    assert "Settings.load()" not in source
-
-
-def test_memory_dialog_session_honors_client_trust_env(monkeypatch) -> None:
-    """行为证据：MemoryManagerDialog 传入 client_trust_env=False/True 后，
-    其真实 Session 的 trust_env 与传入值一致（False 时不继承系统 proxy）。"""
-    import ui.memory_dialog as memory_dialog_module
-
-    # QDialog 装配需要 QApplication；测试内复用/惰性创建，不影响其他测试。
-    from PyQt6.QtWidgets import QApplication
-
-    app = QApplication.instance() or QApplication([])
-    _keep_qapp_alive = app  # 持有引用，防止 GC 在 dialog 存续期间回收 QApplication
-
-    captured: list[requests_SessionLike] = []
-
-    class _OkResponse:
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> dict:
-            return {"messages": [], "summaries": []}
-
-    class FakeSession:
-        def __init__(self) -> None:
-            self.trust_env: bool | None = None  # 记录赋值
-            captured.append(self)
-
-        def get(self, *args, **kwargs) -> _OkResponse:
-            return _OkResponse()
-
-        def delete(self, *args, **kwargs) -> _OkResponse:
-            return _OkResponse()
-
-    monkeypatch.setattr(memory_dialog_module.requests, "Session", FakeSession)
-
-    dialog_false = memory_dialog_module.MemoryManagerDialog(
-        "http://127.0.0.1/api/memory", client_trust_env=False
-    )
-    dialog_true = memory_dialog_module.MemoryManagerDialog(
-        "http://127.0.0.1/api/memory", client_trust_env=True
-    )
-
-    assert captured, "MemoryManagerDialog 必须创建 Session"
-    assert dialog_false.http is captured[0]
-    assert captured[0].trust_env is False
-    assert dialog_true.http is captured[1]
-    assert captured[1].trust_env is True
-
-
-def test_client_session_behavior_uses_settings_snapshot(monkeypatch) -> None:
-    """行为证据：ApiWorker 创建的 Session 使用 Settings 快照的
-    `client_trust_env`（而非 requests 默认 True 或硬编码值）。"""
-    import dataclasses
-
-    import main as main_module
-
-    captured: list[requests_SessionLike] = []
-
-    class FakeSession:
-        def __init__(self) -> None:
-            self.trust_env: bool | None = None  # 记录赋值
-            captured.append(self)
-
-        def __enter__(self) -> "FakeSession":
-            return self
-
-        def __exit__(self, *exc) -> bool:
-            return False
-
-        def post(self, *args, **kwargs):  # 模拟网络失败
-            import requests as _requests
-
-            raise _requests.ConnectionError("offline-test")
-
-    # 用 client_trust_env=False 的 Settings 替换模块级快照，证明 wiring 消费该值。
-    replacement = dataclasses.replace(main_module.settings, client_trust_env=False)
-    monkeypatch.setattr(main_module, "settings", replacement)
-    monkeypatch.setattr(main_module.requests, "Session", FakeSession)
-
-    worker = main_module.ApiWorker("http://127.0.0.1/api/chat")
-    worker.run()
-
-    assert captured, "ApiWorker 必须创建 Session"
-    assert all(session.trust_env is False for session in captured)
-
-
-# 类型占位：避免在类型检查中暴露 requests 依赖。
-class requests_SessionLike:
-    pass
-
-
-# ---------------------------------------------------------------------------
 # Windows Deployment Contract — single process
 # ---------------------------------------------------------------------------
 
@@ -483,32 +265,6 @@ def test_deployment_docs_core_facts_present() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_deployment_runbook_documents_health_readiness_supported() -> None:
-    """Deployment Runbook 必须把 Health/Readiness 与 Startup handshake 标记为
-    SUPPORTED，并继续锁 continuous monitoring / version compatibility 为
-    NOT_IMPLEMENTED / WP4。"""
-    text = (ROOT / "docs/runtime/runtime_deployment_runbook.md").read_text(
-        encoding="utf-8"
-    )
-    assert "Health / Readiness" in text and "SUPPORTED" in text
-    assert "Startup readiness handshake" in text and "SUPPORTED" in text
-    assert "continuous monitoring" in text and "NOT_IMPLEMENTED" in text
-    assert "version compatibility" in text and "NOT_IMPLEMENTED" in text
-
-
-def test_capability_matrix_health_readiness_supported() -> None:
-    """Capability Matrix 必须把 Health/Readiness endpoint 与 Startup handshake
-    更新为 SUPPORTED，并保留 deferred 限制。"""
-    text = (ROOT / "docs/runtime/runtime_capability_matrix.md").read_text(
-        encoding="utf-8"
-    )
-    assert "Health / Readiness endpoint" in text and "SUPPORTED" in text
-    assert "Startup readiness handshake" in text and "SUPPORTED" in text
-    assert "continuous monitoring" in text and "NOT_IMPLEMENTED" in text
-    assert "version compatibility" in text and "NOT_IMPLEMENTED" in text
-    assert "Post-start dependency aggregate health history" in text and "NOT_IMPLEMENTED" in text
-
-
 def test_deployment_runbook_documents_stage6_deployment_targets() -> None:
     text = (ROOT / "docs/runtime/runtime_deployment_runbook.md").read_text(encoding="utf-8")
     assert "Windows Native" in text
@@ -516,66 +272,6 @@ def test_deployment_runbook_documents_stage6_deployment_targets() -> None:
     assert "Kubernetes" in text and "SUPPORTED" in text
     assert "API multi-worker / multi-replica Runtime" in text and "NOT_SUPPORTED" in text
 
-
-# ---------------------------------------------------------------------------
-# Client Proxy 文档防漂移 Guard（transport-wide，不得退回 main.py-only）
-# ---------------------------------------------------------------------------
-
-
-def test_config_reference_documents_client_proxy_scope_transport_wide() -> None:
-    """Configuration Reference 的 Client proxy 必须描述 Desktop Client →
-    LocalAgent Server 的全部 Client HTTP Session，并覆盖 memory management。"""
-    text = (ROOT / "docs/runtime/runtime_configuration_reference.md").read_text(
-        encoding="utf-8"
-    )
-    assert "Desktop Client → LocalAgent Server 的所有 Client HTTP Session" in text
-    # 五类真实消费类别至少包含 memory management / /api/memory。
-    assert "记忆管理" in text and "/api/memory" in text
-    # 消费链应描述启动快照 → ChatPanel plumbing → MemoryManagerDialog。
-    assert "ChatPanel plumbing → MemoryManagerDialog" in text
-    # 不得退回 main.py-only 表述。
-    assert "main.py sessions only" not in text
-
-
-def test_deployment_runbook_documents_client_proxy_scope_transport_wide() -> None:
-    """Deployment Runbook 的 Client Proxy 章节必须覆盖 memory management，
-    并保持 Remote/Client scope 分离。"""
-    text = (ROOT / "docs/runtime/runtime_deployment_runbook.md").read_text(
-        encoding="utf-8"
-    )
-    assert "Desktop Client → LocalAgent Server 的所有 Client HTTP Session" in text
-    assert "记忆管理" in text and "/api/memory" in text
-    # ChatPanel 透传链存在；Remote scope 仍只属于 Server → Remote LLM。
-    assert "ChatPanel" in text and "MemoryManagerDialog" in text and "透传" in text
-    assert "LOCAL_AGENT_REMOTE_TRUST_ENV" in text
-    assert "Server → Remote LLM" in text
-
-
-def test_capability_matrix_client_proxy_evidence_is_transport_wide() -> None:
-    """Capability Matrix 的 Client HTTP Proxy Governance 行必须把 owner/evidence
-    覆盖到 ui/，不能只写 main.py sessions。"""
-    text = (ROOT / "docs/runtime/runtime_capability_matrix.md").read_text(
-        encoding="utf-8"
-    )
-    assert "Client HTTP Proxy Governance" in text
-    assert "ui/memory_dialog.py" in text
-    assert "ui/chat_panel.py plumbing" in text
-    # 不得只写 Settings + main.py sessions。
-    assert "Settings + main.py sessions" not in text
-
-
-def test_owner_matrix_client_proxy_readers_include_ui_plumbing() -> None:
-    """Owner Matrix 的 client http session trust_env 行 readers 必须包含
-    ui/chat_panel.py plumbing 与 ui/memory_dialog.py memory session。"""
-    text = (ROOT / "docs/runtime/runtime_owner_matrix.md").read_text(encoding="utf-8")
-    row = next(
-        line for line in text.splitlines() if "client http session trust_env" in line
-    )
-    assert "ui/chat_panel.py plumbing" in row
-    assert "ui/memory_dialog.py memory session" in row
-    # ChatPanel 只是值传递，不得写成第二 Configuration Owner。
-    assert "ChatPanel" in row
-    assert "Settings.client_trust_env（唯一解析快照）" in row
 
 # ---------------------------------------------------------------------------
 # WP1-D Persistence / Migration / Backup / Restore documentation guards

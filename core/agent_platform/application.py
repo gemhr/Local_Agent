@@ -282,6 +282,9 @@ class AgentApplicationService:
         require_new_run: bool = False,
         before_dispatch=None,
         workspace_volume_generation: str | None = None,
+        ordinary_chat: bool = False,
+        chat_model_profile: str | None = None,
+        chat_use_knowledge: bool = False,
     ) -> AsyncIterator[ExecutionEvent]:
         """单次执行并只投影安全 identity、输出 delta 和 terminal。"""
         registration, definition, workflow_id, workflow_version, effective_input = self._resolve_request(request)
@@ -297,6 +300,9 @@ class AgentApplicationService:
             runtime_instance_id=request.runtime_instance_id,
             require_new_run=require_new_run,
             before_dispatch=before_dispatch, workspace_volume_generation=workspace_volume_generation,
+            ordinary_chat=ordinary_chat,
+            chat_model_profile=chat_model_profile,
+            chat_use_knowledge=chat_use_knowledge,
         )
         result = None
         deferred_deltas: list[str] = []

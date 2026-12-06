@@ -46,6 +46,10 @@ async def history(request: Request, principal: Actor, run_id: str, after_cursor:
     await state.authorization_service.authorize(principal, "RUN", run_id, "SUBSCRIBE", share_workspace_read=True)
     if state.client_event_feed is None:
         raise HTTPException(503, "CLIENT_EVENT_FEED_UNAVAILABLE")
+    if after_cursor:
+        previous = await state.client_event_feed.read_after(run_id, after_cursor - 1, 1)
+        if not previous or previous[0].cursor != after_cursor:
+            raise HTTPException(410, "CLIENT_EVENT_CURSOR_UNAVAILABLE")
     events = await state.client_event_feed.read_after(run_id, after_cursor, limit + 1)
     items = events[:limit]
     return {"run_id": run_id, "events": [asdict(event) for event in items],
