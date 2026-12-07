@@ -237,6 +237,7 @@ class SpaceRow(PersistenceBase):
     kind: Mapped[str] = mapped_column(String(16))
     name: Mapped[str] = mapped_column(String(120))
     owner_user_id: Mapped[UUID] = mapped_column(Uuid)
+    mcp_bindings: Mapped[dict | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
@@ -981,6 +982,7 @@ class DurableToolInvocationRow(PersistenceBase):
     execution_claim_id: Mapped[str | None] = mapped_column(String(255))
     state: Mapped[str] = mapped_column(String(32), nullable=False, server_default=text("'PREPARED'"))
     provider_operation_id: Mapped[str | None] = mapped_column(String(255))
+    remote_operation: Mapped[dict | None] = mapped_column(JSONB)
     committed_result: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     committed_result_digest: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
     uncertainty_reason: Mapped[str | None] = mapped_column(String(128))

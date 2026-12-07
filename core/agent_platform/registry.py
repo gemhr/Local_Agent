@@ -75,6 +75,7 @@ def compile_agent_catalog(
     platform_tool_permission_seed: Mapping[str, frozenset[str]] | None = None,
     actual_tool_registrations: Mapping[str, object] | None = None,
     tool_permission_limits: Mapping[str, frozenset[str]] | None = None,
+    builtin_business_options: Mapping[str, Mapping[str, object]] | None = None,
 ) -> CompiledAgentCatalog:
     """一次性验证并编译注册；所有未知符号/权限声明均 fail closed。"""
     if not isinstance(bundle, AgentRegistrationBundle):
@@ -137,7 +138,10 @@ def compile_agent_catalog(
 
     # Builtin compiled records participate in the same ID uniqueness validation.
     builtin: tuple[CompiledAgentRegistration, ...] = tuple(
-        _compile_builtin_seed(registration, grants, registrations_by_name)
+        _compile_builtin_seed(
+            registration, grants, registrations_by_name,
+            (builtin_business_options or {}).get(registration.agent_id),
+        )
         for registration in raw_builtin
     )
     builtin_ids = {registration.agent_id for registration in builtin}
@@ -292,6 +296,7 @@ def _compile_builtin_seed(
     registration: CompiledAgentRegistration,
     grants: Mapping[str, frozenset[str]],
     actual_tool_registrations: Mapping[str, object],
+    business_options: Mapping[str, object] | None = None,
 ) -> CompiledAgentRegistration:
     """给内置目录补齐明确的 builtin identity，再纳入统一 AgentRegistry。"""
     if not isinstance(registration, CompiledAgentRegistration):
@@ -321,6 +326,7 @@ def _compile_builtin_seed(
         execution_binding=ExecutionBinding(
             kind="dynamic" if registration.model_direct_allowed else "direct"
         ),
+        business_options=business_options or {},
     )
     allowed_tools = definition.allowed_tools
     toolset_identity = hashlib.sha256(json.dumps({

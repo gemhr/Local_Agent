@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from mcp.client import StdioMcpClient
+from mcp.streamable_http import StreamableHttpDiscoveryClient
 from mcp.config import McpServerConfig
 from mcp.errors import McpBoundaryError
 from mcp.models import (
@@ -52,7 +53,8 @@ async def discover_server(
     application shutdown 时关闭）；失败时先 bounded 关闭子进程再返回
     ``DISCOVERY_FAILED`` 结果。
     """
-    client = StdioMcpClient(
+    client_type = StreamableHttpDiscoveryClient if server_config.endpoint else StdioMcpClient
+    client = client_type(
         server_config=server_config,
         connect_timeout_seconds=connect_timeout_seconds,
         request_timeout_seconds=request_timeout_seconds,

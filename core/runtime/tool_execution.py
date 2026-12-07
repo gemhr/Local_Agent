@@ -420,20 +420,28 @@ class ToolAttemptExecutor:
         def elapsed_ms() -> int:
             return max(0, int((time.monotonic() - started_monotonic) * 1000))
 
-        async def mark_durable_unknown(reason: str, provider_operation_id: str | None = None) -> None:
+        async def mark_durable_unknown(
+            reason: str, provider_operation_id: str | None = None, *, remote_rejection_confirmed: bool = False,
+        ) -> None:
             nonlocal durable_finalized, durable_unknown
             if not durable_started or durable_finalized or durable_invocation_service is None:
                 return
-            await durable_invocation_service.unknown(
+            require_checkpoint = getattr(adapter, "requires_remote_approval", False) is True
+            record = await durable_invocation_service.unknown(
                 lease=run_context.durable_lease,
                 invocation_id=invocation.invocation_id,
                 reason=reason,
                 provider_operation_id=provider_operation_id,
+                **(dict(remote_checkpoint_required=True, remote_rejection_confirmed=remote_rejection_confirmed)
+                   if require_checkpoint else {}),
                 **budget_kwargs,
             )
             durable_finalized = True
-            durable_unknown = True
-            tracker.resolve_authoritative(ToolSideEffectState.UNKNOWN)
+            if require_checkpoint and record.state.value == "NOT_COMMITTED":
+                tracker.resolve_authoritative(ToolSideEffectState.NOT_STARTED)
+            else:
+                durable_unknown = True
+                tracker.resolve_authoritative(ToolSideEffectState.UNKNOWN)
 
         def failure_state(state: ToolSideEffectState) -> ToolSideEffectState:
             return ToolSideEffectState.UNKNOWN if durable_unknown else state
@@ -666,7 +674,13 @@ class ToolAttemptExecutor:
                 )
             raise ToolAttemptFailed(error) from None
         except ToolAdapterInvocationError as exc:
-            await mark_durable_unknown("PROVIDER_ERROR_OUTCOME_UNCERTAIN")
+            await mark_durable_unknown(
+                "PROVIDER_ERROR_OUTCOME_UNCERTAIN",
+                remote_rejection_confirmed=(
+                    exc.side_effect_state_authoritative
+                    and exc.side_effect_state is ToolSideEffectState.NOT_STARTED
+                ),
+            )
             if exc.side_effect_state_authoritative:
                 tracker.resolve_authoritative(exc.side_effect_state)
             else:

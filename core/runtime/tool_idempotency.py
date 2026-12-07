@@ -272,6 +272,38 @@ class DurableToolInvocationService:
             row.version += 1
             return self._record(row)
 
+    async def persist_remote_operation(self, *, lease, invocation, operation):
+        """持久化已批准的写请求，再允许 Adapter 发送首次副作用。"""
+        from core.persistence.models import DurableApprovalRow, DurableToolExecutionClaimRow
+
+        async with self.database.transaction() as session:
+            control = await self._lock_current_lease(session, lease)
+            row = await self._locked_row(session, invocation.invocation_id)
+            self._assert_owner(row, lease)
+            approval = await session.get(DurableApprovalRow, row.approval_id) if row.approval_id else None
+            claim = await session.get(DurableToolExecutionClaimRow, row.execution_claim_id) if row.execution_claim_id else None
+            binding = safe_key_digest(invocation.idempotency_key)
+            if (
+                row.state != ToolInvocationState.STARTED.value
+                or control.cancel_requested_at is not None
+                or not approval or not claim or approval.state != "APPROVED"
+                or approval.risk_level != "HIGH" or approval.run_id != lease.run_id
+                or approval.invocation_id != row.invocation_id or approval.step_id != row.step_id
+                or approval.tool_name != row.tool_name or approval.idempotency_key_digest != binding
+                or row.idempotency_key_digest != binding
+                or approval.arguments_digest != invocation.arguments_digest
+                or row.arguments_digest != invocation.arguments_digest
+                or claim.approval_id != approval.approval_id or claim.run_id != lease.run_id
+                or claim.invocation_binding_digest != row.invocation_binding_digest
+                or approval.invocation_binding_digest != row.invocation_binding_digest
+                or (row.remote_operation is not None and row.remote_operation != operation)
+            ):
+                return False
+            row.remote_operation = operation
+            row.provider_operation_id = operation["operation_id"]
+            row.version += 1
+            return True
+
     async def committed(
         self,
         *,
@@ -313,6 +345,8 @@ class DurableToolInvocationService:
         reason: str,
         provider_operation_id: str | None = None,
         budget_repository: object | None = None, budget_operation: dict | None = None,
+        remote_checkpoint_required: bool = False,
+        remote_rejection_confirmed: bool = False,
     ) -> DurableToolInvocation:
         if not reason or len(reason) > 128:
             raise ValueError("uncertainty reason 必须是 bounded safe text")
@@ -325,12 +359,20 @@ class DurableToolInvocationService:
                 )
             row = await self._locked_row(session, invocation_id)
             self._assert_owner(row, lease)
-            if row.state == ToolInvocationState.COMMITTED.value:
+            if row.state in {ToolInvocationState.COMMITTED.value, ToolInvocationState.NOT_COMMITTED.value}:
                 return self._record(row)
             if row.state == ToolInvocationState.UNKNOWN.value:
                 return self._record(row)
             if row.state != ToolInvocationState.STARTED.value:
                 raise ValueError("UNKNOWN 只能由 STARTED 产生")
+            if remote_checkpoint_required and (not row.remote_operation or remote_rejection_confirmed):
+                row.state = ToolInvocationState.NOT_COMMITTED.value
+                row.last_safe_error_code = (
+                    "REMOTE_REJECTION_CONFIRMED" if remote_rejection_confirmed
+                    else "REMOTE_CHECKPOINT_NOT_REACHED"
+                )
+                row.version += 1
+                return self._record(row)
             row.state = ToolInvocationState.UNKNOWN.value
             row.provider_operation_id = provider_operation_id or row.provider_operation_id
             row.uncertainty_reason = reason
@@ -420,15 +462,19 @@ class DurableToolInvocationService:
         current = await self._takeover_for_reconciliation_record(lease=lease, invocation_id=invocation_id)
         if current.state in {ToolInvocationState.COMMITTED, ToolInvocationState.NOT_COMMITTED}:
             return current
+        lookup_with_lease = getattr(provider, "reconcile_durable_with_lease", None)
         lookup = getattr(provider, "reconcile_durable", None)
-        if not callable(lookup):
+        if not callable(lookup) and not callable(lookup_with_lease):
             return await self.record_reconciliation_unknown(
                 lease=lease, invocation_id=invocation_id,
                 error_code=PROVIDER_RECONCILIATION_UNSUPPORTED,
                 max_attempts=1, initial_seconds=5, max_seconds=60,
             )
         try:
-            result = lookup(current)
+            result = (
+                lookup_with_lease(current, lease=lease, database=self.database)
+                if callable(lookup_with_lease) else lookup(current)
+            )
             if inspect.isawaitable(result):
                 result = await result
             result, committed_result = _normalize_reconciliation_evidence(result)
@@ -638,7 +684,7 @@ class DurableToolInvocationService:
         return row
 
     @staticmethod
-    async def _lock_current_lease(session, lease: RunLease) -> None:
+    async def _lock_current_lease(session, lease: RunLease) -> RunControlRow:
         await runtime_repository.lock_run_scope(session, lease.run_id)
         current = (await session.execute(
             select(RunControlRow).where(
@@ -651,6 +697,7 @@ class DurableToolInvocationService:
         )).scalar_one_or_none()
         if current is None:
             raise OwnershipLost("Tool side-effect mutation 的 Run fencing 已失效")
+        return current
 
     @staticmethod
     def _assert_owner(row: DurableToolInvocationRow, lease: RunLease) -> None:
@@ -821,6 +868,13 @@ def _set_result_fields(
     payload: dict[str, object],
     digest: str,
 ) -> None:
+    if row.remote_operation and row.remote_operation["tool"] == "submit_job":
+        from mcp.taskmesh_operations import submitted_job_id
+
+        row.remote_operation = {
+            **row.remote_operation,
+            "external_job_id": submitted_job_id(payload["output"]["content"]),
+        }
     if hasattr(row, "committed_result"):
         row.committed_result = payload
     if hasattr(row, "digest"):

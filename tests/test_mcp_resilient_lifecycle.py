@@ -9,6 +9,7 @@ import sys
 
 import pytest
 
+from core.persistence.repositories.memory_lifecycle import MemoryLifecycleRepository
 from core.runtime.budget import BudgetLedger, RunBudget
 from core.runtime.context import RunContext
 from core.runtime.run_control import DurableRunControlService
@@ -451,6 +452,7 @@ async def test_durable_side_effect_disconnect_stays_unknown_after_reconnect(
     )
     run = DurableRunControlService(clean_database)
     lease = await run.claim("wp6-mcp-run", "wp6-mcp-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     context = RunContext.create(entry_agent_id="core_router", run_id=lease.run_id)
     context.attach_durable_lease(lease)
     context.attach_budget_ledger(BudgetLedger(RunBudget(max_tool_calls=2)))

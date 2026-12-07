@@ -18,7 +18,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CATALOG = ROOT / "docs" / "runtime" / "runtime_error_code_catalog.md"
 MATRIX = ROOT / "docs" / "runtime" / "runtime_capability_matrix.md"
-ROUTER = ROOT / "core" / "agent_router.py"
 
 # 生产代码中真实存在的 MCP_ safe code（mcp/errors.py 类级 + registration/adapter 字符串）
 EXPECTED_MCP_CODES = {
@@ -98,5 +97,9 @@ def test_capability_matrix_marks_real_mcp_e2e_supported() -> None:
 
 def test_estimate_messages_tokens_tolerates_none_content() -> None:
     """native tool_calls assistant 消息 content=None 时估算不得崩溃。"""
-    router_source = ROUTER.read_text(encoding="utf-8")
-    assert "message.get(\"content\") or \"\"" in router_source
+    from core.agent_router import AgentRouter
+    from core.runtime.model_context import ContextBuilder
+
+    router = AgentRouter.__new__(AgentRouter)
+    router.context_builder = ContextBuilder()
+    assert router._estimate_messages_tokens([{"role": "assistant", "content": None}]) >= 0

@@ -22,6 +22,7 @@ Owner 边界（WP0 Frozen Decision）：
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import json
 import time
 from typing import Callable, Mapping
@@ -42,8 +43,10 @@ from core.runtime.tool_contract import (
     thaw_json,
 )
 from mcp.client import StdioMcpClient
+from mcp.config import TASKMESH_WRITE_TOOLS
 from mcp.errors import (
     McpBoundaryError,
+    McpProtocolError,
     McpTransportError,
     McpTransportTimeoutError,
 )
@@ -71,6 +74,9 @@ class McpBackedToolAdapter(ToolAdapter):
         input_schema: Mapping[str, object],
         session_resolver: Callable[[], StdioMcpClient | None],
         request_timeout_seconds: float,
+        remote_schema_digest: str = "",
+        taskmesh_contract: bool = False,
+        remote_http: bool = False,
     ) -> None:
         if not isinstance(spec, ToolExecutionSpec):
             raise ValueError("spec 必须是 ToolExecutionSpec")
@@ -85,7 +91,14 @@ class McpBackedToolAdapter(ToolAdapter):
         self.spec = spec
         self._server_id = server_id
         self._remote_name = remote_name
+        self._remote_schema_digest = remote_schema_digest
+        self._taskmesh_contract = taskmesh_contract
+        self._remote_http = remote_http
         self._input_schema: dict[str, object] = dict(input_schema)
+        if taskmesh_contract:
+            from mcp.taskmesh_operations import model_schema
+
+            self._input_schema = model_schema(self._input_schema, remote_name)
         self._session_resolver = session_resolver
         self._request_timeout_seconds = float(request_timeout_seconds)
         self._replay_counts: dict[str, int] = {}
@@ -116,6 +129,70 @@ class McpBackedToolAdapter(ToolAdapter):
         return self.replay_events
 
     # ---- ToolAdapter Contract ----
+
+    @property
+    def requires_remote_approval(self) -> bool:
+        return self._taskmesh_contract and self._remote_name in TASKMESH_WRITE_TOOLS
+
+    @property
+    def remote_http(self) -> bool:
+        return self._remote_http
+
+    async def is_available_to_run(self, run_context) -> bool:
+        if not self._remote_http:
+            return True
+        if self.requires_remote_approval and run_context.execution_policy not in {
+            "durable-agent-loop.v1", "durable-agent-loop.v2",
+        }:
+            return False
+        from mcp.remote_authorization import execution_grant
+        from mcp.streamable_http import StreamableHttpDiscoveryClient
+
+        client = self._session_resolver()
+        repository = run_context.durable_execution_repository
+        if not isinstance(client, StreamableHttpDiscoveryClient) or repository is None or client.closed or client.broken:
+            return False
+        try:
+            await execution_grant(
+                repository.database, run_context.run_id, client.server_config,
+                self._remote_name, write=self.requires_remote_approval,
+            )
+        except McpProtocolError:
+            return False
+        return True
+
+    async def bind_remote_approval(self, invocation, run_context):
+        from mcp.streamable_http import StreamableHttpDiscoveryClient
+        from mcp.taskmesh_operations import bind_approval
+
+        client = self._session_resolver()
+        try:
+            if not isinstance(client, StreamableHttpDiscoveryClient) or client.closed or client.broken:
+                raise McpProtocolError("remote_server_unavailable")
+            return await bind_approval(
+                run_context, invocation, client.server_config, self._remote_name,
+                self._remote_schema_digest,
+            )
+        except McpBoundaryError as exc:
+            raise self._map_boundary_error(exc) from None
+
+    @property
+    def reconcile_durable_with_lease(self):
+        return self._reconcile_taskmesh if self.requires_remote_approval else None
+
+    async def _reconcile_taskmesh(self, record, *, lease, database):
+        from core.runtime.tool_idempotency import ProviderReconciliationResult
+        from mcp.streamable_http import StreamableHttpDiscoveryClient
+        from mcp.taskmesh_operations import reconcile
+
+        client = self._session_resolver()
+        if not isinstance(client, StreamableHttpDiscoveryClient):
+            return ProviderReconciliationResult.UNKNOWN
+        return await reconcile(
+            client, record, lease=lease, database=database, name=self._remote_name,
+            schema_digest=self._remote_schema_digest, timeout=self._request_timeout_seconds,
+            output_limit=self.spec.max_output_bytes,
+        )
 
     def build_invocation(self, argument_text: str) -> ToolInvocation:
         """Model arguments -> 既有 validation boundary -> immutable Invocation。
@@ -190,7 +267,7 @@ class McpBackedToolAdapter(ToolAdapter):
         if self._replay_counts.get(invocation.invocation_id, 0) >= 1:
             raise self._replay_exhausted()
         is_side_effecting = self.spec.side_effect_kind is not ToolSideEffectKind.NONE
-        if is_side_effecting:
+        if is_side_effecting and not self._taskmesh_contract:
             # side-effect checkpoint：提交副作用前重新检查取消/Deadline。
             context.before_side_effect()
         arguments = thaw_json(invocation.arguments)
@@ -202,12 +279,34 @@ class McpBackedToolAdapter(ToolAdapter):
                 phase=ToolExecutionPhase.VALIDATION,
             )
         remaining = context.remaining_seconds()
+        provider_operation_id = None
         try:
-            result = await client.call_tool(
-                self._remote_name,
-                arguments,
-                timeout=min(remaining, self._request_timeout_seconds),
-            )
+            from mcp.streamable_http import StreamableHttpDiscoveryClient
+
+            if self._taskmesh_contract:
+                from mcp.taskmesh_operations import execute
+
+                if not isinstance(client, StreamableHttpDiscoveryClient):
+                    raise McpProtocolError("taskmesh_transport_required")
+                result, provider_operation_id = await execute(
+                    client, invocation, context, self._remote_name,
+                    self._remote_schema_digest, min(remaining, self._request_timeout_seconds),
+                    self.spec.max_output_bytes,
+                )
+            elif isinstance(client, StreamableHttpDiscoveryClient):
+                if not self._can_replay_read_only():
+                    raise McpProtocolError("remote_mutation_recovery_required")
+                result = await client.execute_read(
+                    run_context=context.run_context, remote_name=self._remote_name,
+                    schema_digest=self._remote_schema_digest, arguments=arguments,
+                    timeout=min(remaining, self._request_timeout_seconds),
+                )
+            else:
+                result = await client.call_tool(
+                    self._remote_name,
+                    arguments,
+                    timeout=min(remaining, self._request_timeout_seconds),
+                )
         except asyncio.CancelledError:
             # Runtime cancellation：client 已 best-effort 发送
             # notifications/cancelled；late response 不会产生第二次完成。
@@ -259,7 +358,10 @@ class McpBackedToolAdapter(ToolAdapter):
             except McpBoundaryError:
                 raise self._replay_exhausted() from None
         context.raise_if_cancelled()
-        return self._normalize_result(result, is_side_effecting)
+        response = self._normalize_result(result, is_side_effecting)
+        if self.requires_remote_approval:
+            return replace(response, provider_operation_id=provider_operation_id)
+        return response
 
     def _can_replay_read_only(self) -> bool:
         """本地 canonical spec 是 replay classification authority。"""
@@ -388,6 +490,8 @@ class McpBackedToolAdapter(ToolAdapter):
         properties = self._input_schema.get("properties")
         if not isinstance(properties, dict):
             return
+        if self._taskmesh_contract and set(payload) - set(properties):
+            raise _ArgumentValidationError()
         for key, property_schema in properties.items():
             if key not in payload or not isinstance(property_schema, dict):
                 continue
@@ -414,6 +518,10 @@ def _validate_json_depth(value: object) -> None:
 
 def _json_type_matches(value: object, expected: object) -> bool:
     """顶层属性 primitive type 检查；未知/缺失 type 声明不失败（permissive）。"""
+    if isinstance(expected, (list, tuple)):
+        from core.runtime.business_output_schema import schema_matches
+
+        return schema_matches({"type": expected}, value)
     if expected == "string":
         return isinstance(value, str)
     if expected == "boolean":

@@ -324,6 +324,56 @@ const purposeLabels: Record<string, string> = {
   AGENT_TEXT: '单 Agent 文本任务', WORKFLOW_TEXT: '文本接力 Workflow', WORKFLOW_CI_ARTIFACT: '受控 CI 产物 Workflow',
 }
 
+type McpServer = {
+  id: string
+  available: boolean
+  enabled: boolean
+  bound: boolean
+  status: string
+  tools: { name: string; local_name: string; enabled: boolean; approval_required: boolean; schema: object | null }[]
+}
+
+function McpBindings(props: PageProps) {
+  const directory = useQuery<{ can_manage: boolean; servers: McpServer[] }>(props, 'mcp-servers')
+  const { save, busy, error } = useMutation(props)
+  const [checks, setChecks] = useState<Record<string, { ok: boolean; code?: string; schemas: Record<string, object> }>>({})
+  if (!directory.data) return directory.error ? <Loading error={directory.error} retry={directory.reload} /> : null
+  if (!directory.data.servers.length) return null
+  const manage = directory.data.can_manage
+  return <section className="panel">
+    <h2>远程 MCP 服务</h2>
+    {error && <Banner tone="error">{error}</Banner>}
+    {directory.data.servers.map(server => {
+      const path = `mcp-servers/${encodeURIComponent(server.id)}`
+      const check = checks[server.id]
+      const key = [props.space.id, server.id, server.enabled, ...server.tools.filter(tool => tool.enabled).map(tool => tool.name)].join('/')
+      return <form className="definition-form" key={key} onSubmit={event => {
+        event.preventDefault()
+        const values = new FormData(event.currentTarget)
+        void save(path, 'PUT', { enabled: values.has('enabled'), tools: values.getAll('tool') }, directory.reload)
+      }}>
+        <h3>{server.id} · {server.enabled ? '已启用' : '未启用'}</h3>
+        <label><input type="checkbox" name="enabled" defaultChecked={server.enabled} disabled={!manage || !server.available} /> 为当前 Space 启用</label>
+        {server.tools.map(tool => <details key={tool.name}>
+          <summary>{tool.local_name} · {tool.approval_required ? '需审批' : '按平台策略执行'}</summary>
+          <label><input type="checkbox" name="tool" value={tool.name} defaultChecked={tool.enabled} disabled={!manage || !server.available} /> 启用工具</label>
+          <pre>{JSON.stringify(check?.schemas[tool.name] ?? tool.schema, null, 2)}</pre>
+        </details>)}
+        {check && <p role="status">{check.ok ? '连接成功，已刷新工具定义' : `连接失败 · ${check.code ?? 'MCP_UNAVAILABLE'}`}</p>}
+        <div className="form-actions">
+          <button type="button" className="button secondary" disabled={busy || !server.available} onClick={() =>
+            void save<typeof check>(`${path}/check`, 'POST', {}, result => {
+              if (result) setChecks(current => ({ ...current, [server.id]: result }))
+            })}>测试连接并发现工具</button>
+          {manage && <button className="button primary" disabled={busy || !server.available}>保存 MCP 绑定</button>}
+          {manage && server.bound && <button type="button" className="button secondary" disabled={busy} onClick={() =>
+            void save(path, 'DELETE', {}, directory.reload)}>移除 MCP 绑定</button>}
+        </div>
+      </form>
+    })}
+  </section>
+}
+
 export function RuntimePage(props: PageProps) {
   const runtimes = useQuery<Instance[]>(props, 'runtime-instances')
   const directory = useQuery<{ targets: RuntimeTarget[]; bindings: RuntimeBinding[] }>(props, 'runtime-bindings')
@@ -333,6 +383,7 @@ export function RuntimePage(props: PageProps) {
   const refresh = () => { directory.reload(); runtimes.reload() }
   return <>
     <Heading title="Runtime" detail="查看当前身份可使用的受信实例和已授权用途。" />
+    <McpBindings key={props.space.id} {...props} />
     {error && <Banner tone="error">{error}</Banner>}
     {directory.data ? <>
       {directory.data.targets.length > 0 && <section className="panel">

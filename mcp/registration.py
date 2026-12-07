@@ -41,6 +41,7 @@ from core.runtime.tool_registry import (
 )
 from mcp.client import StdioMcpClient
 from mcp.config import McpServerConfig
+from mcp.errors import McpProtocolError
 from mcp.models import McpDiscoverySnapshot, McpServerDiscoveryStatus
 from mcp.adapter import McpBackedToolAdapter
 
@@ -190,16 +191,22 @@ def _register_server(
             max_output_bytes=mapping.max_output_bytes,
             max_concurrency=mapping.max_concurrency,
         )
-        adapter = McpBackedToolAdapter(
-            spec=spec,
-            server_id=discovery_result.server_id,
-            remote_name=descriptor.remote_name,
-            input_schema=input_schema,
-            session_resolver=session_resolver_factory(
-                discovery_result.server_id
-            ),
-            request_timeout_seconds=request_timeout_seconds,
-        )
+        try:
+            adapter = McpBackedToolAdapter(
+                spec=spec,
+                server_id=discovery_result.server_id,
+                remote_name=descriptor.remote_name,
+                remote_schema_digest=descriptor.input_schema_digest,
+                input_schema=input_schema,
+                session_resolver=session_resolver_factory(
+                    discovery_result.server_id
+                ),
+                request_timeout_seconds=request_timeout_seconds,
+                taskmesh_contract=bool(config.taskmesh_version),
+                remote_http=bool(config.endpoint),
+            )
+        except McpProtocolError:
+            return _failed(discovery_result.server_id, "MCP_TOOL_INPUT_SCHEMA_INVALID")
         try:
             tool_descriptor = ToolDescriptor(
                 name=local_name,

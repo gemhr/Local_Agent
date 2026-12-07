@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -39,7 +40,7 @@ from core.runtime import (
     create_run_context,
 )
 from core.runtime.retry import RetryExecutor, RetryPolicy
-from core.runtime.agent_registry import DEFAULT_AGENT_REGISTRY
+from core.runtime.agent_registry import AgentRegistry, DEFAULT_AGENT_REGISTRY
 from core.runtime.retry import OperationIdempotency
 from core.runtime.tool_adapters import ToolAdapterInvocationError
 from core.runtime.tool_contract import (
@@ -621,13 +622,19 @@ def test_read_only_hint_cannot_override_local_policy_or_spec():
         registry.register(builtin)
     registry.register(registration)
     registry.freeze()
-    catalog = ToolPolicyCatalog(
-        tool_registry=registry, agent_registry=DEFAULT_AGENT_REGISTRY
+    router = DEFAULT_AGENT_REGISTRY.resolve("core_router")
+    assert registration.descriptor.name not in router.actual_allowed_tools
+    agent_registry = AgentRegistry(
+        replace(router, actual_allowed_tools=router.actual_allowed_tools | {registration.descriptor.name})
+        if agent_id == router.agent_id
+        else DEFAULT_AGENT_REGISTRY.resolve(agent_id)
+        for agent_id in DEFAULT_AGENT_REGISTRY.agent_ids
     )
+    catalog = ToolPolicyCatalog(tool_registry=registry, agent_registry=agent_registry)
     register_default_tool_policies(catalog)
     catalog.register(policy)
     catalog.freeze()
-    governance = ToolGovernanceService(catalog, DEFAULT_AGENT_REGISTRY)
+    governance = ToolGovernanceService(catalog, agent_registry)
 
     context = ToolGovernanceContext(
         principal_agent_id="core_router", run_id="run-1", step_id="step-1"

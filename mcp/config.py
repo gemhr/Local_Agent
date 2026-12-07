@@ -63,8 +63,10 @@ _ALLOWED_RISK_FACTS = frozenset(
 _ALLOWED_RISK_LEVELS = frozenset({"LOW", "MEDIUM", "HIGH"})
 
 _ALLOWED_SERVER_FIELDS = frozenset(
-    {"server_id", "command", "arguments", "environment", "enabled", "tools"}
+    {"server_id", "command", "arguments", "environment", "enabled", "tools", "endpoint", "discovery_credential_env", "taskmesh_version", "workspace_managed", "max_in_flight"}
 )
+TASKMESH_WRITE_TOOLS = frozenset({"submit_job", "stop_job"})
+TASKMESH_JOB_TOOLS = frozenset({"stop_job", "get_job_status", "get_case_results"})
 _ALLOWED_TOOL_MAPPING_FIELDS = frozenset(
     {
         "local_name",
@@ -110,6 +112,11 @@ class McpServerConfig:
     environment: tuple[tuple[str, str], ...] = ()
     enabled: bool = True
     tools: tuple[McpToolPolicyMapping, ...] = ()
+    endpoint: str | None = None
+    discovery_credential_env: tuple[str, str] | None = None
+    taskmesh_version: str | None = None
+    workspace_managed: bool = False
+    max_in_flight: int = 4
 
     def environment_dict(self) -> dict[str, str]:
         return dict(self.environment)
@@ -220,6 +227,54 @@ def _parse_server(server_id: object) -> McpServerConfig:
         or _SERVER_ID_PATTERN.fullmatch(server_id_value) is None
     ):
         raise McpConfigError("server_id_invalid")
+    endpoint = server_id.get("endpoint")
+    if "endpoint" in server_id:
+        if (
+            not isinstance(endpoint, str) or not endpoint or len(endpoint) > 1024
+            or _reject_control_chars(endpoint)
+            or any(key in server_id for key in ("command", "arguments", "environment"))
+        ):
+            raise McpConfigError("remote_discovery_config_invalid")
+        enabled = server_id.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise McpConfigError("enabled_invalid")
+        refs = server_id.get("discovery_credential_env")
+        if refs is not None and (
+            not isinstance(refs, list) or len(refs) != 2 or refs[0] == refs[1]
+            or any(not isinstance(ref, str) or not re.fullmatch(r"LOCAL_AGENT_MCP_SECRET_[A-Z0-9_]{1,64}", ref) for ref in refs)
+        ):
+            raise McpConfigError("remote_discovery_credentials_invalid")
+        tools = _parse_tool_mappings(server_id.get("tools", {}))
+        taskmesh_version = server_id.get("taskmesh_version")
+        workspace_managed = server_id.get("workspace_managed", False)
+        max_in_flight = server_id.get("max_in_flight", 4)
+        if type(workspace_managed) is not bool:
+            raise McpConfigError("workspace_managed_invalid")
+        if type(max_in_flight) is not int or not 1 <= max_in_flight <= _MAX_CONCURRENCY_MAX:
+            raise McpConfigError("remote_max_in_flight_invalid")
+        if "taskmesh_version" in server_id and (
+            not isinstance(taskmesh_version, str)
+            or not re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", taskmesh_version)
+            or refs is None
+        ):
+            raise McpConfigError("taskmesh_version_invalid")
+        for mapping in tools:
+            if taskmesh_version and mapping.remote_name not in TASKMESH_WRITE_TOOLS | TASKMESH_JOB_TOOLS:
+                raise McpConfigError("taskmesh_tool_invalid")
+            contract = (mapping.side_effect_kind, mapping.idempotency)
+            if taskmesh_version and mapping.remote_name in TASKMESH_WRITE_TOOLS:
+                if contract != ("LOCAL_STATE_MUTATION", "NON_IDEMPOTENT"):
+                    raise McpConfigError("taskmesh_mutation_policy_invalid")
+            elif contract != ("NONE", "READ_ONLY"):
+                raise McpConfigError("remote_mutation_recovery_required")
+        if any(not {"EXTERNAL_NETWORK", "DATA_EGRESS"}.issubset(m.risk_facts) for m in tools):
+            raise McpConfigError("remote_tool_risk_facts_required")
+        return McpServerConfig(server_id=server_id_value, command="", enabled=enabled, tools=tools,
+                               endpoint=endpoint, discovery_credential_env=tuple(refs) if refs else None,
+                               taskmesh_version=taskmesh_version, workspace_managed=workspace_managed,
+                               max_in_flight=max_in_flight)
+    if {"discovery_credential_env", "taskmesh_version", "workspace_managed", "max_in_flight"} & server_id.keys():
+        raise McpConfigError("remote_discovery_config_invalid")
     command = server_id.get("command")
     if (
         not isinstance(command, str)

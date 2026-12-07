@@ -933,6 +933,8 @@ class Settings:
     otel_trace_sample_ratio: float
     health_check_timeout_seconds: float
     skill_roots: tuple[str, ...] = ()
+    workspace_chat_skills: tuple[str, ...] = ()
+    workspace_chat_durable_loop: bool = False
     tool_allowed_read_roots: tuple[str, ...] = ()
     agentevalops_trace_export_enabled: bool = False
     agentevalops_base_url: str = ""
@@ -1693,6 +1695,11 @@ class Settings:
             health_check_timeout_seconds=health_check_timeout_seconds,
             skill_roots=tuple(str((Path(project_root) / item.strip()).resolve())
                 for item in os.getenv("LOCAL_AGENT_SKILL_ROOTS", "skills").split(os.pathsep) if item.strip()),
+            workspace_chat_skills=tuple(
+                name.strip() for name in os.getenv("LOCAL_AGENT_WORKSPACE_CHAT_SKILLS", "").split(",")
+                if name.strip()
+            ),
+            workspace_chat_durable_loop=_env_strict_bool("LOCAL_AGENT_WORKSPACE_CHAT_DURABLE_LOOP", False),
             tool_allowed_read_roots=tool_allowed_read_roots,
             agentevalops_trace_export_enabled=agentevalops_trace_export_enabled,
             agentevalops_base_url=agentevalops_base_url,

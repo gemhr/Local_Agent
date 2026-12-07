@@ -1226,6 +1226,11 @@ async def lifespan(app: FastAPI):
             mcp_integration.start,
             component="mcp_integration_discovery",
         )
+    from mcp.workspace import WorkspaceMcp
+    app.state.workspace_mcp = WorkspaceMcp(
+        persistence_database, mcp_server_configs,
+        mcp_integration.discovery_snapshot if mcp_integration is not None else None,
+    )
     # Phase9-WP2：discovery 快照 -> canonical local name + local policy 映射
     # -> MCP-backed ToolRegistration / ToolPolicy。必须在 Registry / Catalog
     # freeze 之前完成（STARTUP_SNAPSHOT_ONLY，无运行期 mutation）。任一 tool
@@ -1302,6 +1307,12 @@ async def lifespan(app: FastAPI):
     permission_limits = {
         name: agents for name, agents in permission_seed.items() if name.startswith("stage8_")
     }
+    chat_skills = settings.workspace_chat_skills
+    for name in chat_skills:
+        skill_catalog.get(name)
+    if chat_skills:
+        for name in ("load_skill", "read_skill_resource"):
+            permission_seed[name] = permission_seed.get(name, frozenset()) | {"core_router"}
     for policy in mcp_policies:
         permission_seed[policy.tool_name] = policy.allowed_agent_ids & registered_agent_ids
         permission_limits[policy.tool_name] = permission_seed[policy.tool_name]
@@ -1321,6 +1332,7 @@ async def lifespan(app: FastAPI):
             },
             platform_tool_permission_seed=permission_seed,
             tool_permission_limits=permission_limits,
+            builtin_business_options={"core_router": {"skills": chat_skills}} if chat_skills else None,
         ),
         component="agent_catalog",
     )
@@ -1579,6 +1591,7 @@ async def lifespan(app: FastAPI):
                 ORDINARY_ESTIMATE if settings.ordinary_estimated_request_admission else None
             ),
             shared_run_budget=settings.shared_run_budget,
+            workspace_chat_durable_loop=settings.workspace_chat_durable_loop,
         ),
     )
 
@@ -1631,7 +1644,7 @@ async def lifespan(app: FastAPI):
     )
 
     async def reconcile_tool_candidate(candidate):
-        """生产对账 lane：claim Run 后仅调用 adapter 的只读 provider lookup。"""
+        """Claim Run 后由 Adapter 对账。仅已绑定 TaskMesh 合同可按原操作重放。"""
         lease = await durable_run_control.claim(
             candidate.run_id, app.state.application_metadata.instance_id, tool_recovery=candidate,
         )

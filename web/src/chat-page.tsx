@@ -152,7 +152,7 @@ export function ChatPage({ api, space, user }: { api: WorkspaceApi; space: Space
   }, [selected, draftKey, refresh, user, space.id])
 
   const current = session?.turns.at(-1)
-  const unsettled = current?.status === 'PENDING'
+  const unsettled = current?.status === 'PENDING' || current?.status === 'UNKNOWN'
   const deadline = session?.idle_deadline
   useEffect(() => {
     const signal = scope.current?.signal

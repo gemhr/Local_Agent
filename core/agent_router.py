@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """智能体路由与多智能体编排模块。"""
 
+import asyncio
 import json
 import logging
 import re
@@ -1713,17 +1714,23 @@ class AgentRouter:
             from core.agent_platform.ci_status import TOOL_NAME
             return self.tool_discovery.discover_tools(TOOL_NAME, agent_id, run_context)
         candidates = self.tool_discovery.discover_tools(user_query, agent_id, run_context)
+        selected = {item.descriptor.name: item for item in candidates}
+        if getattr(run_context, "execution_policy", None) in {"durable-agent-loop.v1", "durable-agent-loop.v2"}:
+            for registration in self.tool_registry.registrations():
+                if getattr(registration.adapter, "remote_http", False) is True:
+                    name = registration.descriptor.name
+                    for item in self.tool_discovery.discover_tools(name, agent_id, run_context):
+                        if item.descriptor.name == name:
+                            selected[name] = item
         definition = self.agent_registry.resolve(agent_id).definition
         catalog = getattr(self, "skill_catalog", None)
         if definition is not None and catalog is not None and catalog.for_agent(definition):
             from core.skills.tool_adapter import TOOL_NAMES
-            selected = {item.descriptor.name: item for item in candidates}
             for name in TOOL_NAMES:
                 for item in self.tool_discovery.discover_tools(name, agent_id, run_context):
                     if item.descriptor.name == name:
                         selected[name] = item
-            return tuple(selected.values())
-        return candidates
+        return tuple(selected.values())
 
     def _tool_registrations_for_run(
         self, agent_id: str, user_query: str, run_context: RunContext | None
@@ -1761,6 +1768,7 @@ class AgentRouter:
             snapshot = await self.tool_snapshot_store.load(run_context.run_id)
             if snapshot is None:
                 candidates = self._discover_run_tools(user_query, agent_id, run_context)
+                candidates = await self._authorized_tool_candidates(candidates, run_context)
                 candidate = self.tool_discovery.create_tool_snapshot(
                     run_context.run_id,
                     candidates,
@@ -1771,11 +1779,21 @@ class AgentRouter:
             snapshot = hydrate_tool_snapshot(snapshot, self.tool_registry)
         else:
             candidates = self._discover_run_tools(user_query, agent_id, run_context)
+            candidates = await self._authorized_tool_candidates(candidates, run_context)
             snapshot = self.tool_discovery.create_tool_snapshot(
                 run_context.run_id, candidates, selection_query=user_query
             )
         run_context.attach_tool_resolution_snapshot(snapshot)
         return snapshot
+
+    @staticmethod
+    async def _authorized_tool_candidates(candidates, run_context):
+        allowed = []
+        for registration in candidates:
+            available = getattr(registration.adapter, "is_available_to_run", None)
+            if available is None or await available(run_context):
+                allowed.append(registration)
+        return tuple(allowed)
 
     async def load_tool_resolution_snapshot(self, run_id: str):
         """WP4 resume seam：只 load/validate，不重新 discovery。"""
@@ -2142,6 +2160,16 @@ class AgentRouter:
                     governance_denial_message(auth_decision.safe_error_code),
                 )
         try:
+            if getattr(adapter, "requires_remote_approval", False) is True:
+                if event_emitter is None:
+                    raise ToolGovernanceError(
+                        ToolGovernanceErrorCode.APPROVAL_REQUIRED,
+                        governance_denial_message(ToolGovernanceErrorCode.APPROVAL_REQUIRED.value),
+                    )
+                invocation = asyncio.run_coroutine_threadsafe(
+                    adapter.bind_remote_approval(invocation, active_context),
+                    event_emitter.parent._loop,
+                ).result()
             execution_spec = adapter.spec_for(invocation)
         except ToolAdapterInvocationError as exc:
             raise ToolExecutionFailed(

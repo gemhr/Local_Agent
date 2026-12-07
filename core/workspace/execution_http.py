@@ -7,8 +7,31 @@ from fastapi import APIRouter, Request, Response
 from core.workspace.contracts import AgentConfig, AgentTask, AgentUpdate, TaskLaunch, WorkflowCopy, WorkflowEdit, WorkflowPublish
 from core.workspace.contracts import RuntimeBind, RuntimeEdit
 from core.workspace.http import Actor
+from mcp.workspace import WorkspaceMcpBinding
 
 router = APIRouter(prefix="/spaces/{space_id}", tags=["workspace execution"])
+
+
+@router.get("/mcp-servers")
+async def list_mcp_servers(space_id: UUID, principal: Actor, request: Request):
+    return await request.app.state.workspace_mcp.list(principal, space_id)
+
+
+@router.put("/mcp-servers/{server_id}", status_code=204)
+async def update_mcp_server(space_id: UUID, server_id: str, binding: WorkspaceMcpBinding, principal: Actor, request: Request):
+    await request.app.state.workspace_mcp.update(principal, space_id, server_id, binding)
+    return Response(status_code=204)
+
+
+@router.delete("/mcp-servers/{server_id}", status_code=204)
+async def remove_mcp_server(space_id: UUID, server_id: str, principal: Actor, request: Request):
+    await request.app.state.workspace_mcp.update(principal, space_id, server_id)
+    return Response(status_code=204)
+
+
+@router.post("/mcp-servers/{server_id}/check")
+async def check_mcp_server(space_id: UUID, server_id: str, principal: Actor, request: Request):
+    return await request.app.state.workspace_mcp.check(principal, space_id, server_id)
 
 
 @router.get("/execution-catalog")

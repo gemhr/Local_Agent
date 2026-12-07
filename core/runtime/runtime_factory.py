@@ -617,6 +617,7 @@ class CoordinatedRuntimeFactory:
         "_request_counting_exception",
         "_ordinary_request_counting_policy",
         "_shared_run_budget",
+        "_workspace_chat_durable_loop",
     )
 
     def __init__(
@@ -635,7 +636,9 @@ class CoordinatedRuntimeFactory:
         request_counting_exception=None,
         ordinary_request_counting_policy=None,
         shared_run_budget: bool = False,
+        workspace_chat_durable_loop: bool = False,
     ) -> None:
+        self._workspace_chat_durable_loop = workspace_chat_durable_loop
         if not isinstance(services, ApplicationRuntimeServices):
             raise TypeError("services must be ApplicationRuntimeServices")
         if not isinstance(agent_registry, AgentRegistry):
@@ -1063,6 +1066,9 @@ class CoordinatedRuntimeFactory:
         definition = self._agent_registry.resolve(agent_id).definition
         selected_policy = (getattr(rehydrated_root, "execution_policy", None)
                            or execution_policy or definition.business_options.get("execution_policy", "fixed-plan.v1"))
+        if (rehydrated_root is None and execution_policy is None and ordinary_chat
+                and self._workspace_chat_durable_loop):
+            selected_policy = LOOP_POLICY_V2
         from core.agent_platform.ci_status import AGENT_ID as STATUS_AGENT, ADAPTER_ID as STATUS_ADAPTER, MODES, validate_route
         if rehydrated_root is not None:
             adaptive_route = rehydrated_root.resume_input.get("adaptive_route")

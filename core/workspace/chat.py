@@ -10,7 +10,8 @@ from sqlalchemy import func, select
 
 from core.auth import AUTHORIZATION_OBJECT_NOT_OWNED, AuthError, ObjectAuthorizationService
 from core.persistence.models import (
-    ClientDeliveryEventRow, RunControlRow, WorkspaceChatAttachmentRow, WorkspaceChatSessionRow, WorkspaceChatTurnRow,
+    ClientDeliveryEventRow, DurableToolInvocationRow, RunControlRow,
+    WorkspaceChatAttachmentRow, WorkspaceChatSessionRow, WorkspaceChatTurnRow,
 )
 from core.runtime.memory_scope import MemoryAccessContext
 from core.workspace.service import WorkspaceError, WorkspaceService
@@ -95,10 +96,18 @@ class WorkspaceChat:
             ClientDeliveryEventRow.event_type.in_(END),
         ).order_by(ClientDeliveryEventRow.cursor))
         terminals = {event.run_id: event for event in events}
+        pending = [turn.run_id for turn in turns if turn.run_id not in terminals and not turn.rejected]
+        unknown = set(await session.scalars(select(DurableToolInvocationRow.run_id).where(
+            DurableToolInvocationRow.run_id.in_(pending),
+            DurableToolInvocationRow.state == "UNKNOWN",
+            DurableToolInvocationRow.remote_operation.is_not(None),
+        ))) if pending else set()
         result = []
         for turn in turns:
             terminal = terminals.get(turn.run_id)
             status = END[terminal.event_type] if terminal else "REJECTED" if turn.rejected else "PENDING"
+            if status == "PENDING" and turn.run_id in unknown:
+                status = "UNKNOWN"
             if terminal and status != "UNKNOWN":
                 control = await session.get(RunControlRow, turn.run_id)
                 if control is None or control.state != "CLOSED":

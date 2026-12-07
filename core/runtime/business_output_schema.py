@@ -18,8 +18,12 @@ def schema_matches(schema: Mapping[str, Any], value: Any) -> bool:
         "boolean": isinstance(value, bool),
         "null": value is None,
     }
-    if expected is not None and (expected not in type_valid or not type_valid[expected]):
-        return False
+    if expected is not None:
+        types = expected if isinstance(expected, (list, tuple)) else (expected,)
+        if not all(isinstance(name, str) and name in type_valid for name in types):
+            return False
+        if not any(type_valid[name] for name in types):
+            return False
     if "enum" in schema and value not in schema["enum"]:
         return False
     if isinstance(value, dict):
