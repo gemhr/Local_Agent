@@ -40,19 +40,15 @@ def _user_message_id() -> str:
     return f"msg_{timestamp:012x}{token_hex(7)}"
 
 
-class OpenCodeRuntimeAdapter:
+class OpenCodeSessionClient:
     kind = "OPENCODE"
     def __init__(
         self,
         instance: OpenCodeInstanceSettings,
         *,
-        runs: ExternalRunRepository,
-        run_registry: RunRegistry,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._instance = instance
-        self._runs = runs
-        self._run_registry = run_registry
         self.target_digest = canonical_payload_digest({
             "origin": str(httpx.URL(instance.base_url)),
             "workspace": instance.workspace,
@@ -116,6 +112,10 @@ class OpenCodeRuntimeAdapter:
     @property
     def deployment(self) -> str:
         return self._instance.deployment
+
+    @property
+    def company_cloud(self) -> bool:
+        return self._instance.company_cloud
 
     def workflow_artifact_workspace(self) -> str:
         if self._instance.deployment != "LOCAL" or not self._instance.use_instance_tool_permissions:
@@ -237,7 +237,7 @@ class OpenCodeRuntimeAdapter:
         result = replace(result, external_assistant_id=assistant_id)
         if error is not None and error["name"] == "MessageAbortedError":
             if cancel_reason is not None:
-                return OpenCodeRuntimeAdapter._cancelled(result, cancel_reason)
+                return OpenCodeSessionClient._cancelled(result, cancel_reason)
             return replace(result, error_code="OPENCODE_TASK_FAILED", safe_message="OpenCode 报告任务中止")
         if error is not None or finish in ("length", "content-filter", "error"):
             return replace(result, error_code="OPENCODE_TASK_FAILED", safe_message="OpenCode 报告任务失败")
@@ -279,7 +279,7 @@ class OpenCodeRuntimeAdapter:
 
     async def _message_result(
         self, result: ExecutionResult, session_id: str, user_message_id: str,
-        *, assistant_id: str | None = None, cancel_reason: str | None = None,
+        *, assistant_id: str | None = None, cancel_reason: str | None = None, enforce_model: bool = False,
     ) -> ExecutionResult:
         path = f"/session/{session_id}/message"
         if assistant_id is not None:
@@ -304,7 +304,35 @@ class OpenCodeRuntimeAdapter:
                 candidates.append(message)
         if len(candidates) != 1:
             raise RuntimeAdapterError(*_RESULT_UNKNOWN)
+        if enforce_model:
+            self.require_reported_model(candidates[0])
         return self._interpret(candidates[0], result, session_id, user_message_id, cancel_reason)
+
+    def require_reported_model(self, response: dict):
+        info = response.get("info")
+        if (not isinstance(info, dict) or info.get("providerID") != self._instance.provider_id
+                or info.get("modelID") != self._instance.model_id):
+            raise RuntimeAdapterError(*_RESULT_UNKNOWN)
+
+    async def abort_session(self, session_id: str) -> bool:
+        if not _SESSION_ID.fullmatch(session_id):
+            return False
+        try:
+            response = await self._client.post(f"/session/{session_id}/abort", timeout=3)
+            response.raise_for_status()
+            return response.json() is True
+        except (httpx.HTTPError, ValueError):
+            return False
+
+
+class OpenCodeRuntimeAdapter(OpenCodeSessionClient):
+    def __init__(
+        self, instance: OpenCodeInstanceSettings, *, runs: ExternalRunRepository,
+        run_registry: RunRegistry, transport: httpx.AsyncBaseTransport | None = None,
+    ):
+        super().__init__(instance, transport=transport)
+        self._runs = runs
+        self._run_registry = run_registry
 
     async def reread(self, row: ExternalRunRow) -> ExecutionResult | None:
         if row.terminal_status is None and self._run_registry.get(row.run_id) is not None:

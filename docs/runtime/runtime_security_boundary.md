@@ -290,6 +290,18 @@ EdDSA JWT 验证。Principal 由服务端 JWT claims 与 PostgreSQL `users`/`use
 
 ### Workspace 空间授权
 
+个人 Connector 由实际 HUMAN Owner 在自己的 PERSONAL Space 注册。设备标识采用独立的 `prd:` 命名空间，设备身份只在 /connector/v1 接受。配对码单次有效，设备凭证经 Authorization 传输。中心只持久化随机凭证的摘要。已认证的设备请求同时检查当前 Owner、空间、连接代际、绑定修订、执行 Profile、逻辑操作及摘要。
+
+START 和启动许可要求当前绑定修订与冻结修订一致。临时停用后重新启用会推进修订，只有已获启动许可的原操作可以在当前认证代际跨修订接收 QUERY、CANCEL 和回传原执行证据。设备、租户、所有者、个人空间、Harness、受信 Profile 和冻结摘要必须匹配。控制投递携带当前连接修订，不携带提示词，不改写原绑定，不恢复永久撤销的设备。缺少终止证据时 UNKNOWN 继续占用设备。
+
+中心每个逻辑操作最多保留 96 条 START 和当前控制代际各一条 QUERY、CANCEL。同代际同类型复用投递，创建新控制投递时在设备行锁和 Run 锁内清除更早代际的控制投递。启动许可、取消意图、执行身份和结算依据保留在原操作及 Run 中，旧代际仍由设备代际校验拒绝。
+
+团队 Workspace 的部署授权来自中心配置。团队成员、团队管理员和全局管理员均无权使用他人的个人设备。个人 Agent 只能由正式 Workspace Task 进入设备派发。评测、普通 Chat、旧直接执行、Workflow 和 Mission 不接入该设备身份。
+
+确认终态与客户端结果在外部 Run 事务中提交。取消请求、设备 ACK、Harness 接纳及确认终止分别记录。OpenCode 仅按原 Session 和原消息对账。DSH 的 SDK Host 冷启动没有既有 Turn 查询入口，保留 UNKNOWN 和端侧原身份。启动授权后的断连或撤销存在有限的既授权窗口，不能据此宣称离线任务立即终止。
+
+首发两个 Profile 对平台只提供已验证文本结果。DSH 的固定受限卷及 OpenCode 本机工作区由设备管理，个人 Connector 不开放宿主路径读取、文件导出、通用网络代理或 Shell 接口。
+
 `/api/v1/spaces` 复用相同的 Bearer 中间件，只接受数据库中仍有效的 HUMAN。服务端使用 Principal
 的 tenant 和用户 ID 创建空间。个人空间仅所有者可读。团队空间只对所有者和已加入的有效成员开放，
 其 OWNER、ADMIN 可管理成员，MEMBER 可查看成员。租户 ADMIN 同样需要有效的空间角色。

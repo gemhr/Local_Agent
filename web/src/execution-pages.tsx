@@ -6,16 +6,24 @@ import { Banner } from './spaces'
 import { taskHref } from './observation-pages'
 
 type PageProps = { api: WorkspaceApi; space: Space }
+type PersonalBinding = { device_id: string; harness: 'OPENCODE' | 'DSH'; revision: number }
+type PersonalDevice = Omit<PersonalBinding, 'device_id'> & {
+  id: string; name: string; enabled: boolean; paired: boolean
+  status: 'ONLINE' | 'OFFLINE' | 'PAIRING' | 'REVOKED'
+}
+type Pairing = { device: PersonalDevice; pairing_code: string; expires_at: string }
 type AgentBase = { id: string; version: string; name: string; runtime_kinds: string[]; sandbox_available?: boolean }
 type Agent = {
   id: string; name: string; description: string; revision: number
   base_agent_id: string; base_agent_version: string; instructions: string
+  personal_runtime?: PersonalBinding
 }
 type Instance = { id: string; name: string; kind: string; deployment: string | null; purposes: string[]; status: string }
 type RuntimeTarget = { id: string; kind: string; deployment: string; shared: boolean; capabilities: string[] }
 type RuntimeBinding = Partial<RuntimeTarget> & {
   id: string; name: string; target_id: string; approved: boolean; enabled: boolean; can_manage: boolean; can_execute: boolean
   last_execution: string | null
+  legacy_target?: boolean
   environment: { passed: boolean; checked_at: string; version?: string; code?: string } | null
 }
 const capabilityLabels: Record<string, string> = {
@@ -34,22 +42,24 @@ type Draft = { name: string; description: string; runtime_instance_id: string | 
 type Release = {
   version: string; name: string; description: string; requires_ci_input: boolean
   runtime_instance_id: string; approval_phase: string | null; steps: Step[]
+  legacy_target?: boolean
 }
 type Workflow = { id: string; name: string; template_id: string; template_version: string; revision: number | null; draft: Draft | null; versions: Release[] }
 type TaskReceipt = { kind: string; status: string; run_id?: string; workflow_run_id?: string; events_url?: string; detail_url?: string }
 
-function useQuery<T>({ api, space }: PageProps, path: string) {
+function useQuery<T>({ api, space }: PageProps, path: string, enabled = true) {
   const [data, setData] = useState<T>()
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
   useEffect(() => {
+    if (!enabled) return
     const request = new AbortController()
     api.execution<T>(space.id, path, request.signal).then(
       result => { if (!request.signal.aborted) setData(result) },
       failure => { if (!request.signal.aborted) setError(errorText(failure)) },
     )
     return () => request.abort()
-  }, [api, space.id, path, revision])
+  }, [api, space.id, path, revision, enabled])
   return {
     data, setData, error,
     reload: () => { setError(''); setRevision(value => value + 1) },
@@ -116,6 +126,9 @@ function AgentForm(props: PageProps & { agents: AgentBase[]; entry?: Agent; onDo
   const [description, setDescription] = useState(entry?.description ?? '')
   const [instructions, setInstructions] = useState(entry?.instructions ?? '')
   const [baseId, setBaseId] = useState(entry?.base_agent_id ?? agents[0]?.id ?? '')
+  const devices = useQuery<PersonalDevice[]>(props, 'personal-runtime-devices', space.kind === 'PERSONAL')
+  const [binding, setBinding] = useState<PersonalBinding | null | undefined>()
+  const selectedBinding = binding === undefined ? entry?.personal_runtime : binding
   const base = agents.find(item => item.id === baseId)
   const { save, busy, error } = useMutation(props)
 
@@ -125,6 +138,7 @@ function AgentForm(props: PageProps & { agents: AgentBase[]; entry?: Agent; onDo
     void save<Agent>(entry ? `agents/${entry.id}` : 'agents', entry ? 'PUT' : 'POST', {
       name, description, instructions, base_agent_id: base.id, base_agent_version: base.version,
       ...(entry && { expected_revision: entry.revision }),
+      ...(binding !== undefined && { personal_runtime: binding }),
     }, onDone)
   }
 
@@ -132,13 +146,29 @@ function AgentForm(props: PageProps & { agents: AgentBase[]; entry?: Agent; onDo
     <header className="panel-heading"><h2>{entry ? entry.name : '新建 Agent 配置'}</h2>
       {entry && <Link className="button secondary" to={taskUrl(space, `&config=${entry.id}`)}>用此 Agent 创建任务</Link>}
     </header>
-    {entry && <p className="muted form-meta">修订 {entry.revision} · Native</p>}
+    {entry && <p className="muted form-meta">修订 {entry.revision} · {entry.personal_runtime ? runtimeName(entry.personal_runtime.harness) : 'Native'}</p>}
     {error && <Banner tone="error">{error}</Banner>}
     <form className="definition-form" onSubmit={submit}>
       <div><label htmlFor="agent-name">Agent 名称</label><input id="agent-name" value={name} required maxLength={120} onChange={event => setName(event.target.value)} /></div>
       <div><label htmlFor="agent-base">Native 底座</label><select id="agent-base" required value={baseId} onChange={event => setBaseId(event.target.value)}>
         {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name} · {agent.id} @{agent.version}</option>)}
       </select></div>
+      {space.kind === 'PERSONAL' && <div>
+        <label htmlFor="agent-device">运行位置</label>
+        <select id="agent-device" value={selectedBinding ? `${selectedBinding.device_id}@${selectedBinding.revision}` : ''} onChange={event => {
+          const device = devices.data?.find(item => `${item.id}@${item.revision}` === event.target.value)
+          setBinding(device ? { device_id: device.id, harness: device.harness, revision: device.revision } : null)
+        }}>
+          <option value="">部门 Native</option>
+          {selectedBinding && !devices.data?.some(item => item.id === selectedBinding.device_id &&
+            item.revision === selectedBinding.revision && item.paired && item.enabled) &&
+            <option value={`${selectedBinding.device_id}@${selectedBinding.revision}`} disabled>{runtimeName(selectedBinding.harness)} · 已保存的绑定</option>}
+          {devices.data?.filter(item => item.paired && item.enabled).map(item =>
+            <option key={item.id} value={`${item.id}@${item.revision}`}>{item.name} · {runtimeName(item.harness)} · 绑定修订 {item.revision}</option>)}
+        </select>
+        {devices.error && <Banner tone="error">{devices.error}</Banner>}
+        {selectedBinding && <p className="muted">绑定修订 {selectedBinding.revision} · 文本任务，单任务执行</p>}
+      </div>}
       <div><label htmlFor="agent-description">描述</label><input id="agent-description" value={description} maxLength={1000} onChange={event => setDescription(event.target.value)} /></div>
       <div><label htmlFor="agent-instructions">任务指令</label><textarea id="agent-instructions" required rows={6} maxLength={4000}
         value={instructions} onChange={event => setInstructions(event.target.value)} /></div>
@@ -164,7 +194,7 @@ export function AgentsPage(props: PageProps) {
   }
 
   return <>
-    <Heading title="Agent" detail="查看已注册入口，保存可用于 Native 任务的配置。"
+    <Heading title="Agent" detail="查看已注册入口，保存 Agent 指令与运行位置。"
       actions={manage && <button className="button primary" type="button" onClick={() => { setSelection('new'); setNotice('') }}><Plus size={16} /> 新建 Agent</button>} />
     {notice && <Banner tone="notice">{notice}</Banner>}
     {catalog.data && <section className="panel catalog-panel">
@@ -374,6 +404,78 @@ function McpBindings(props: PageProps) {
   </section>
 }
 
+function PersonalRuntimeDevices(props: PageProps) {
+  const devices = useQuery<PersonalDevice[]>(props, 'personal-runtime-devices')
+  const { save, busy, error } = useMutation(props)
+  const [name, setName] = useState('')
+  const [harness, setHarness] = useState<PersonalBinding['harness']>('OPENCODE')
+  const [pairing, setPairing] = useState<Pairing>()
+  const labels = { ONLINE: '在线', OFFLINE: '离线', PAIRING: '等待配对', REVOKED: '已撤销' }
+
+  useEffect(() => {
+    if (!pairing) return
+    const timer = window.setTimeout(() => setPairing(undefined), Math.max(0, Date.parse(pairing.expires_at) - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [pairing])
+
+  return <section className="panel">
+    <header className="panel-heading"><h2>个人设备</h2>
+      <button className="button secondary" type="button" onClick={devices.reload}>刷新状态</button>
+    </header>
+    <p className="muted">个人设备支持受信 Harness 的文本任务。设备离线时暂停新任务接入。</p>
+    {(error || devices.error) && <Banner tone="error">{error || devices.error}</Banner>}
+    <form className="definition-form" onSubmit={event => {
+      event.preventDefault()
+      void save<Pairing>('personal-runtime-devices', 'POST', { name, harness }, result => {
+        setPairing(result)
+        setName('')
+        devices.reload()
+      })
+    }}>
+      <label htmlFor="personal-device-name">设备名称</label>
+      <input id="personal-device-name" required maxLength={120} value={name} onChange={event => setName(event.target.value)} />
+      <label htmlFor="personal-device-harness">Harness</label>
+      <select id="personal-device-harness" value={harness} onChange={event => setHarness(event.target.value === 'DSH' ? 'DSH' : 'OPENCODE')}>
+        <option value="OPENCODE">OpenCode</option>
+        <option value="DSH">DeepSeek Harness</option>
+      </select>
+      <button className="button primary" disabled={busy}>生成配对码</button>
+    </form>
+    {pairing && <div className="catalog-item">
+      <div>
+        <strong>{pairing.device.name}的一次性配对码</strong>
+        <p>在设备端使用 HTTPS 配对。到期时间 {new Date(pairing.expires_at).toLocaleTimeString()}</p>
+        <input aria-label="一次性配对码" readOnly value={pairing.pairing_code} onFocus={event => event.target.select()} />
+      </div>
+      <button className="button secondary" type="button" onClick={() => setPairing(undefined)}>隐藏配对码</button>
+    </div>}
+    {devices.data?.map(device => <div key={device.id} className="catalog-item">
+      <div>
+        <strong>{device.name}</strong>
+        <p>{runtimeName(device.harness)} · {labels[device.status]} · 绑定修订 {device.revision}</p>
+      </div>
+      {device.status !== 'REVOKED' && <div className="form-actions">
+        <button className="button secondary" type="button" disabled={busy || (!device.enabled && !device.paired)} onClick={() =>
+          void save(`personal-runtime-devices/${device.id}/${device.enabled ? 'disable' : 'enable'}`, 'POST', {}, devices.reload)}>
+          {device.enabled ? '禁用' : '启用'}
+        </button>
+        <button className="button secondary" type="button" disabled={busy} onClick={() =>
+          void save<Pairing>(`personal-runtime-devices/${device.id}/rotate`, 'POST', {}, result => {
+            setPairing(result)
+            devices.reload()
+          })}>重新配对</button>
+        <button className="button secondary" type="button" disabled={busy} onClick={() => {
+          if (!window.confirm(`撤销「${device.name}」的设备凭证？`)) return
+          void save(`personal-runtime-devices/${device.id}/revoke`, 'POST', {}, () => {
+            if (pairing?.device.id === device.id) setPairing(undefined)
+            devices.reload()
+          })
+        }}>撤销</button>
+      </div>}
+    </div>)}
+  </section>
+}
+
 export function RuntimePage(props: PageProps) {
   const runtimes = useQuery<Instance[]>(props, 'runtime-instances')
   const directory = useQuery<{ targets: RuntimeTarget[]; bindings: RuntimeBinding[] }>(props, 'runtime-bindings')
@@ -383,6 +485,7 @@ export function RuntimePage(props: PageProps) {
   const refresh = () => { directory.reload(); runtimes.reload() }
   return <>
     <Heading title="Runtime" detail="查看当前身份可使用的受信实例和已授权用途。" />
+    {props.space.kind === 'PERSONAL' && <PersonalRuntimeDevices {...props} />}
     <McpBindings key={props.space.id} {...props} />
     {error && <Banner tone="error">{error}</Banner>}
     {directory.data ? <>
@@ -407,6 +510,7 @@ export function RuntimePage(props: PageProps) {
           <header className="panel-heading"><h2>{item.name}</h2><span className="role-badge">{item.enabled ? '已启用' : '已禁用'}</span></header>
           <p>{runtimeName(item.kind)} · {item.kind === 'DSH' ? 'Linux Docker' : item.deployment} · {item.environment?.version ?? '版本待检查'}</p>
           <p>{item.approved ? '已获目标授权' : '目标授权或修订已失效'} · {item.shared ? '与其他已授权 Space 共享工作卷' : '绑定当前 Space'} · {item.can_execute ? '可以创建任务' : '当前不可执行'}</p>
+          {item.legacy_target && <Banner tone="notice">此历史目标已停用新执行。请创建合规绑定，已有任务仍可查看。</Banner>}
           <p>{item.environment?.passed ? '环境检查通过' : item.environment ? '环境检查失败' : '尚未检查'}
             {item.environment && ` · ${new Date(item.environment.checked_at).toLocaleString()}`}</p>
           {item.last_execution && <p>最近执行 · {({ SUCCEEDED: '已完成', FAILED: '已失败', CANCELLED: '已取消', UNKNOWN: '待核实', ACTIVE: '执行中', CREATED: '已接纳' } as Record<string, string>)[item.last_execution] ?? item.last_execution}</p>}
@@ -422,10 +526,10 @@ export function RuntimePage(props: PageProps) {
             <label htmlFor={`name-${item.id}`}>实例名称</label>
             <input key={item.name} id={`name-${item.id}`} name="name" defaultValue={item.name} required maxLength={120} />
             <div className="form-actions">
-            <button className="button secondary" disabled={busy}>保存名称</button>
-            <button type="button" className="button secondary" disabled={busy || !item.approved} onClick={() =>
+            <button className="button secondary" disabled={busy || item.legacy_target}>保存名称</button>
+            <button type="button" className="button secondary" disabled={busy || !item.approved || item.legacy_target} onClick={() =>
               void save(`runtime-bindings/${item.id}/check`, 'POST', {}, refresh)}>环境检查</button>
-            <button type="button" className="button secondary" disabled={busy || (!item.enabled && (!item.approved || !item.environment?.passed))} onClick={() =>
+            <button type="button" className="button secondary" disabled={busy || item.legacy_target || (!item.enabled && (!item.approved || !item.environment?.passed))} onClick={() =>
               void save(`runtime-bindings/${item.id}`, 'PUT', { name: item.name, enabled: !item.enabled }, refresh)}>{item.enabled ? '禁用' : '启用'}</button>
             <button type="button" className="button secondary" disabled={busy} onClick={() =>
               void save(`runtime-bindings/${item.id}`, 'DELETE', {}, refresh)}>解除绑定</button>
@@ -434,6 +538,9 @@ export function RuntimePage(props: PageProps) {
         </section>)}</div>
     </> : <Loading error={directory.error} retry={directory.reload} />}
     {runtimes.data ? <div className="overview-grid">
+      {runtimes.data.filter(item => item.status === 'LEGACY_DISABLED').map(item => <section className="panel" key={item.id}>
+        <h2>{item.name}</h2><p>历史目标已停用新执行。请在 Agent 或 Workflow 中选择合规 Runtime。</p>
+      </section>)}
       {runtimes.data.filter(item => item.status === 'CONFIGURED').map(item => <section className="panel" key={`${item.kind}:${item.id}`}>
         <header className="panel-heading"><h2>{item.name}</h2><span className="role-badge">已配置</span></header>
         <p>{item.kind}{item.deployment && ` · ${item.deployment}`}</p>
@@ -467,6 +574,7 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
   const [timeout, setTimeoutSeconds] = useState('')
   const { save, busy, error } = useMutation(props)
   const config = agents.find(item => item.id === configId)
+  const personal = config?.personal_runtime
   const workflow = workflows.find(item => item.id === workflowId)
   const release = version === null ? workflow?.versions[0] : workflow?.versions.find(item => item.version === version)
   const invalidVersion = version !== null && !release
@@ -474,21 +582,21 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
   const textInstances = runtimes.filter(item => item.kind === runtime && item.purposes.includes('AGENT_TEXT'))
   const hasRuntime = (kind: string) => base?.runtime_kinds.includes(kind) &&
     runtimes.some(item => item.kind === kind && item.purposes.includes('AGENT_TEXT'))
-  const canSubmit = mode === 'WORKFLOW' ? !!release : !!base && (!configId || !!config) &&
-    (runtime === 'NATIVE' || textInstances.some(item => item.id === instanceId))
+  const canSubmit = mode === 'WORKFLOW' ? !!release && !release.legacy_target : !!base && (!configId || !!config) &&
+    (!!personal || runtime === 'NATIVE' || textInstances.some(item => item.id === instanceId))
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!canSubmit || busy || receipt || (sandbox && runtime === 'NATIVE' && (readingFiles || fileError))) return
+    if (!canSubmit || busy || receipt || (!personal && sandbox && runtime === 'NATIVE' && (readingFiles || fileError))) return
     const payload = mode === 'WORKFLOW' && release && workflow ? {
       kind: mode, workflow_id: workflow.id, version: release.version,
       ...(release.requires_ci_input && { incident_id: incident.trim(), execution_id: execution.trim() }),
     } : {
-      kind: 'AGENT', runtime_kind: runtime, input,
+      kind: 'AGENT', runtime_kind: personal?.harness ?? runtime, input,
       ...(config ? { config_id: config.id, expected_revision: config.revision } : { agent_id: base.id, agent_version: base.version }),
-      ...(runtime !== 'NATIVE' && { runtime_instance_id: instanceId }),
+      ...(!config && runtime !== 'NATIVE' && { runtime_instance_id: instanceId }),
       ...(timeout && { timeout_seconds: Number(timeout) }),
-      ...(runtime === 'NATIVE' && sandbox && base.sandbox_available && { sandbox: true, sandbox_files: sandboxFiles }),
+      ...(!personal && runtime === 'NATIVE' && sandbox && base.sandbox_available && { sandbox: true, sandbox_files: sandboxFiles }),
     }
     const serialized = JSON.stringify(payload)
     if (key.current?.payload !== serialized) key.current = { payload: serialized, requestId: crypto.randomUUID() }
@@ -537,16 +645,17 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
             <option value="">注册入口 · {base?.id} @{base?.version}</option>
             {agents.map(item => <option key={item.id} value={item.id}>{item.name} · 修订 {item.revision}</option>)}
           </select></div>
-          <div><label htmlFor="task-runtime">Runtime</label><select id="task-runtime" value={runtime} onChange={event => { setRuntime(event.target.value); setInstanceId('') }}>
+          {!personal && <div><label htmlFor="task-runtime">Runtime</label><select id="task-runtime" value={runtime} onChange={event => { setRuntime(event.target.value); setInstanceId('') }}>
             <option value="NATIVE">Native</option><option value="OPENCODE" disabled={!!configId || !hasRuntime('OPENCODE')}>OpenCode</option>
             <option value="DSH" disabled={!!configId || !hasRuntime('DSH')}>DeepSeek Harness</option>
           </select>
-          {configId && <p className="muted">已保存的 Agent 配置使用 Native。</p>}</div>
-          {runtime !== 'NATIVE' && <div><label htmlFor="task-instance">{runtimeName(runtime)} 实例</label><select id="task-instance" value={instanceId} required onChange={event => setInstanceId(event.target.value)}>
+          {configId && <p className="muted">已保存的 Agent 配置使用 Native。</p>}</div>}
+          {personal && <p>个人 {runtimeName(personal.harness)} · 绑定修订 {personal.revision}</p>}
+          {!personal && runtime !== 'NATIVE' && <div><label htmlFor="task-instance">{runtimeName(runtime)} 实例</label><select id="task-instance" value={instanceId} required onChange={event => setInstanceId(event.target.value)}>
             <option value="">请选择实例</option>
             {textInstances.map(item => <option key={item.id} value={item.id}>{item.name} · {item.deployment}</option>)}
           </select></div>}
-          {runtime === 'NATIVE' && base?.sandbox_available && <div>
+          {!personal && runtime === 'NATIVE' && base?.sandbox_available && <div>
             <label><input type="checkbox" checked={sandbox} onChange={event => setSandbox(event.target.checked)} /> 使用 Sandbox</label>
             {sandbox && <>
               <label htmlFor="sandbox-files">任务文件（可选）</label>
@@ -573,13 +682,14 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
           </select></div>}
           {release && <>
           <p className="muted">绑定实例 {release.runtime_instance_id}</p>
+          {release.legacy_target && <Banner tone="notice">此历史版本已禁止新执行。请重新配置合规 Runtime 并发布新版本。</Banner>}
           {release.requires_ci_input && <>
             <div><label htmlFor="incident-id">Incident ID</label><input id="incident-id" required value={incident} onChange={event => setIncident(event.target.value)} /></div>
             <div><label htmlFor="execution-id">Execution ID</label><input id="execution-id" required value={execution} onChange={event => setExecution(event.target.value)} /></div>
           </>}</>}
         </>}
         <button type="submit" className="button primary" disabled={busy || !canSubmit ||
-          (mode === 'AGENT' && runtime === 'NATIVE' && sandbox && (readingFiles || !!fileError))}>{busy ? '正在提交…' : '提交任务'}</button>
+          (mode === 'AGENT' && !personal && runtime === 'NATIVE' && sandbox && (readingFiles || !!fileError))}>{busy ? '正在提交…' : '提交任务'}</button>
       </form>
     </>}
   </section>

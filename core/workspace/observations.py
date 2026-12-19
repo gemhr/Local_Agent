@@ -5,6 +5,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from core.auth import AUTHORIZATION_OBJECT_NOT_OWNED, AuthError, ObjectAuthorizationService
 from core.persistence.models import (
+    PersonalRuntimeOperationRow,
     ClientDeliveryEventRow as Feed, ExternalRunRow as External, RunControlRow as Control,
     RuntimeEventJournalRow as Journal, RuntimeRunExecutionRow as Execution,
     SpaceRow, WorkflowApprovalRow as Approval, WorkflowRunRow as Workflow,
@@ -167,6 +168,14 @@ async def task_detail(database, application, workflow, authorization, principal,
             external = await session.get(External, task_id)
             task["resource_status"] = (external.dsh_resource or {}).get("state")
             task["cancel_reason"] = external.cancel_reason
+        if (config.get("agent_config") or {}).get("personal_runtime"):
+            operation = await session.scalar(select(PersonalRuntimeOperationRow).where(PersonalRuntimeOperationRow.run_id == task_id))
+            if operation is not None:
+                external = await session.get(External, task_id)
+                task.update(
+                    cancel_reason=external.cancel_reason, cancel_state=operation.cancel_state,
+                    binding_revision=operation.binding_revision,
+                )
     task["result"] = await run_result(database, application, task_id, kind=task["runtime_kind"])
     return task
 

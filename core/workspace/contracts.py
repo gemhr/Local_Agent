@@ -16,12 +16,19 @@ class WorkspaceInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class PersonalRuntimeBinding(WorkspaceInput):
+    device_id: Annotated[str, StringConstraints(pattern=r"^prd:[0-9a-f]{32}$")]
+    harness: Literal["OPENCODE", "DSH"]
+    revision: Revision
+
+
 class AgentConfig(WorkspaceInput):
     name: Name
     description: Description = ""
     base_agent_id: Identifier
     base_agent_version: Identifier
     instructions: Instruction
+    personal_runtime: PersonalRuntimeBinding | None = None
 
 
 class AgentUpdate(AgentConfig):
@@ -80,11 +87,11 @@ class AgentTask(WorkspaceInput):
         if self.config_id is not None:
             if self.agent_id is not None or self.agent_version is not None or self.expected_revision is None:
                 raise ValueError("保存的 Agent 要求精确修订号，不能同时选择注册 Agent")
-            if self.runtime_kind != "NATIVE":
-                raise ValueError("保存的 Agent 仅支持 Native")
+            if self.runtime_instance_id is not None:
+                raise ValueError("保存的 Agent 使用修订绑定的 Runtime")
         elif self.agent_id is None or self.agent_version is None or self.expected_revision is not None:
             raise ValueError("必须指定注册 Agent 与版本")
-        if (self.runtime_kind != "NATIVE") != (self.runtime_instance_id is not None):
+        if self.config_id is None and (self.runtime_kind != "NATIVE") != (self.runtime_instance_id is not None):
             raise ValueError("外部 Runtime 需要实例 ID")
         return self
 

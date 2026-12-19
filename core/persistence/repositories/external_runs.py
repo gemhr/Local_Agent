@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from sqlalchemy import func, or_, select
 
 from core.agent_platform.runtime_adapter import DSH_CONFIRMED_OUTPUT_BYTES
-from core.persistence.models import ExternalRunRow, RunControlRow, RuntimeRunExecutionRow
+from core.persistence.models import ExternalRunRow, PersonalRuntimeOperationRow, RunControlRow, RuntimeRunExecutionRow
 from core.persistence.repositories.runtime import lock_run_scope, workflow_claim_allowed
 from core.runtime.cancellation import CancellationReason
 from core.runtime.run_control import DurableRunControlService
@@ -46,48 +46,65 @@ class ExternalRunRepository:
         async with self._database.session() as session:
             return await session.get(ExternalRunRow, run_id)
 
+    async def personal_observation(self, run_id: str):
+        async with self._database.session() as session:
+            return await session.scalar(select(PersonalRuntimeOperationRow).where(
+                PersonalRuntimeOperationRow.run_id == run_id,
+            ))
+
     async def claim(
         self, request: RuntimeRequest, result: ExecutionResult, target_digest: str, *,
+        workflow_target_digest: str | None = None, repair_only: bool = False,
+        runtime_kind: str = "OPENCODE", dsh_resource: dict | None = None,
+    ) -> str | None:
+        async with self._database.transaction() as session:
+            return await self.claim_in_transaction(
+                session, request, result, target_digest, workflow_target_digest=workflow_target_digest,
+                repair_only=repair_only, runtime_kind=runtime_kind, dsh_resource=dsh_resource,
+            )
+
+    async def claim_in_transaction(
+        self, session, request: RuntimeRequest, result: ExecutionResult, target_digest: str, *,
         workflow_target_digest: str | None = None, repair_only: bool = False,
         runtime_kind: str = "OPENCODE", dsh_resource: dict | None = None,
     ) -> str | None:
         access = request.memory_access_context
         if access is None:
             raise ValueError("External Run requires a trusted owner context")
-        async with self._database.transaction() as session:
-            await lock_run_scope(session, result.run_id)
-            if not await workflow_claim_allowed(
-                session, result.run_id, runtime_kind, request, runtime_target_digest=workflow_target_digest,
-                repair_only=repair_only,
-            ):
-                raise ExternalRunConflict(result.run_id)
-            control = await session.get(RunControlRow, result.run_id)
-            if (
-                (control is not None and (control.fencing_token > 0 or control.state == "CLOSED"))
-                or await session.get(RuntimeRunExecutionRow, result.run_id) is not None
-                or await session.get(ExternalRunRow, result.run_id) is not None
-            ):
-                raise ExternalRunConflict(result.run_id)
-            if runtime_kind == "DSH" and await session.scalar(select(ExternalRunRow.run_id).where(
-                ExternalRunRow.runtime_kind == "DSH",
-                ExternalRunRow.dsh_resource["state"].astext == "UNCONFIRMED",
-            ).limit(1)) is not None:
-                raise DshCleanupPending
-            session.add(ExternalRunRow(
-                run_id=result.run_id, trace_id=result.trace_id,
-                instance_id=request.runtime_instance_id, target_digest=target_digest, runtime_kind=runtime_kind,
-                tenant_id=access.tenant_id, user_id=access.user_id, conversation_id=access.conversation_id,
-                session_id=access.session_id, agent_id=result.agent_id, agent_version=result.agent_version,
-                observation_state="CREATED", cancel_reason=control.cancel_reason if control else None,
-                dsh_resource=dsh_resource,
-            ))
-            await self._feed.append_external_in_transaction(session, result.run_id, "run.started", {"status": "running"})
-            return control.cancel_reason if control else None
+        await lock_run_scope(session, result.run_id)
+        if not await workflow_claim_allowed(
+            session, result.run_id, runtime_kind, request, runtime_target_digest=workflow_target_digest,
+            repair_only=repair_only,
+        ):
+            raise ExternalRunConflict(result.run_id)
+        control = await session.get(RunControlRow, result.run_id)
+        if (
+            (control is not None and (control.fencing_token > 0 or control.state == "CLOSED"))
+            or await session.get(RuntimeRunExecutionRow, result.run_id) is not None
+            or await session.get(ExternalRunRow, result.run_id) is not None
+        ):
+            raise ExternalRunConflict(result.run_id)
+        if runtime_kind == "DSH" and not request.runtime_instance_id.startswith("prd:") and await session.scalar(select(ExternalRunRow.run_id).where(
+            ExternalRunRow.runtime_kind == "DSH",
+            ExternalRunRow.dsh_resource["state"].astext == "UNCONFIRMED",
+        ).limit(1)) is not None:
+            raise DshCleanupPending
+        session.add(ExternalRunRow(
+            run_id=result.run_id, trace_id=result.trace_id,
+            instance_id=request.runtime_instance_id, target_digest=target_digest, runtime_kind=runtime_kind,
+            tenant_id=access.tenant_id, user_id=access.user_id, conversation_id=access.conversation_id,
+            session_id=access.session_id, agent_id=result.agent_id, agent_version=result.agent_version,
+            observation_state="CREATED", cancel_reason=control.cancel_reason if control else None,
+            dsh_resource=dsh_resource,
+        ))
+        await self._feed.append_external_in_transaction(session, result.run_id, "run.started", {"status": "running"})
+        return control.cancel_reason if control else None
 
     async def recoverable_dsh_runs(self) -> list[ExternalRunRow]:
         async with self._database.session() as session:
             rows = await session.scalars(select(ExternalRunRow).where(
                 ExternalRunRow.runtime_kind == "DSH",
+                ~ExternalRunRow.instance_id.startswith("prd:"),
                 or_(
                     ExternalRunRow.observation_state.in_(("CREATED", "ACTIVE")),
                     ExternalRunRow.dsh_resource["state"].astext.in_(("PENDING", "UNCONFIRMED")),
@@ -226,58 +243,68 @@ class ExternalRunRepository:
         async with self._database.transaction() as session:
             await lock_run_scope(session, run_id)
             row = await session.get(ExternalRunRow, run_id)
-            if row.observation_state in {"CREATED", "ACTIVE"}:
-                row.observation_state = "UNKNOWN"
-                row.error_code = f"{row.runtime_kind}_RESULT_UNKNOWN"
-                row.updated_at = func.now()
-                payload = {"error_code": row.error_code}
-                if row.runtime_kind == "DSH" and reason is not None:
-                    payload["reason"] = reason
-                await self._feed.append_external_in_transaction(
-                    session, run_id, "run.observation_lost", payload,
-                )
+            await self.observe_unknown_locked(session, row, reason=reason)
+
+    async def observe_unknown_locked(self, session, row, *, reason=None):
+        if row.observation_state in {"CREATED", "ACTIVE"}:
+            row.observation_state = "UNKNOWN"
+            row.error_code = f"{row.runtime_kind}_RESULT_UNKNOWN"
+            row.updated_at = func.now()
+            payload = {"error_code": row.error_code}
+            if row.runtime_kind == "DSH" and reason is not None:
+                payload["reason"] = reason
+            await self.append_locked(session, row.run_id, "run.observation_lost", payload)
+
+    async def append_locked(self, session, run_id, event_type, payload):
+        await self._feed.append_external_in_transaction(session, run_id, event_type, payload)
 
     async def finish(self, result: ExecutionResult) -> ExternalRunRow:
         """已确认状态与客户端终态使用同一事务。迟到结果不能改写终态。"""
         async with self._database.transaction() as session:
             await lock_run_scope(session, result.run_id)
-            row = await session.get(ExternalRunRow, result.run_id)
-            if row.terminal_status is not None:
-                return row
-            if row.runtime_kind == "DSH" and (
-                row.observation_state == "UNKNOWN" or row.trace_id != result.trace_id
+            return await self.finish_locked(session, result)
+
+    async def finish_locked(self, session, result: ExecutionResult) -> ExternalRunRow:
+        """调用方持有 Run 锁，派发事实可与权威终态一起提交。"""
+        row = await session.get(ExternalRunRow, result.run_id)
+        if row.terminal_status is not None:
+            return row
+        personal_dsh = row.runtime_kind == "DSH" and row.instance_id.startswith("prd:")
+        if row.runtime_kind == "DSH" and (
+            (row.observation_state == "UNKNOWN" and not personal_dsh) or row.trace_id != result.trace_id
+        ):
+            raise ExternalRunConflict(result.run_id)
+        if row.runtime_kind == "DSH" and result.status.value == "SUCCEEDED":
+            evidence, body = result.dsh_turn, result.output
+            if (
+                (row.observation_state != "ACTIVE" and not (personal_dsh and row.observation_state == "UNKNOWN"))
+                or row.trace_id != result.trace_id or evidence is None
+                or not row.external_session_id or row.external_session_id != evidence.session_id
+                or not row.user_message_id or row.user_message_id != evidence.message_id
+                or evidence.turn < 1 or not 0 <= evidence.input_seq < evidence.assistant_seq < evidence.terminal_seq
+                or result.output_disposition not in {"ACCEPTED", "NOT_REQUIRED"}
+                or not body or len(body.encode("utf-8")) > DSH_CONFIRMED_OUTPUT_BYTES
             ):
                 raise ExternalRunConflict(result.run_id)
-            if row.runtime_kind == "DSH" and result.status.value == "SUCCEEDED":
-                evidence, body = result.dsh_turn, result.output
-                if (
-                    row.observation_state != "ACTIVE" or row.trace_id != result.trace_id or evidence is None
-                    or not row.external_session_id or row.external_session_id != evidence.session_id
-                    or not row.user_message_id or row.user_message_id != evidence.message_id
-                    or evidence.turn < 1 or not 0 <= evidence.input_seq < evidence.assistant_seq < evidence.terminal_seq
-                    or result.output_disposition not in {"ACCEPTED", "NOT_REQUIRED"}
-                    or not body or len(body.encode("utf-8")) > DSH_CONFIRMED_OUTPUT_BYTES
-                ):
-                    raise ExternalRunConflict(result.run_id)
-                row.dsh_confirmed_result = {
-                    "version": 1, **asdict(evidence), "body": body,
-                    "sha256": sha256(body.encode("utf-8")).hexdigest(),
-                    "output_disposition": result.output_disposition,
-                }
-                await self._feed.append_external_in_transaction(
-                    session, result.run_id, "output.delta", {"text": body},
-                )
-            row.observation_state = "TERMINAL"
-            row.terminal_status = result.status.value
-            row.stop_reason = result.stop_reason.value
-            row.error_code = result.error_code
-            row.assistant_message_id = result.external_assistant_id
-            row.updated_at = func.now()
-            event_type = {"SUCCEEDED": "run.completed", "FAILED": "run.failed", "CANCELLED": "run.cancelled"}[
-                result.status.value
-            ]
-            payload = {"status": result.status.value.lower(), "stop_reason": row.stop_reason}
-            if row.error_code is not None:
-                payload["error_code"] = row.error_code
-            await self._feed.append_external_in_transaction(session, result.run_id, event_type, payload)
-            return row
+            row.dsh_confirmed_result = {
+                "version": 1, **asdict(evidence), "body": body,
+                "sha256": sha256(body.encode("utf-8")).hexdigest(),
+                "output_disposition": result.output_disposition,
+            }
+            await self._feed.append_external_in_transaction(
+                session, result.run_id, "output.delta", {"text": body},
+            )
+        row.observation_state = "TERMINAL"
+        row.terminal_status = result.status.value
+        row.stop_reason = result.stop_reason.value
+        row.error_code = result.error_code
+        row.assistant_message_id = result.external_assistant_id
+        row.updated_at = func.now()
+        event_type = {"SUCCEEDED": "run.completed", "FAILED": "run.failed", "CANCELLED": "run.cancelled"}[
+            result.status.value
+        ]
+        payload = {"status": result.status.value.lower(), "stop_reason": row.stop_reason}
+        if row.error_code is not None:
+            payload["error_code"] = row.error_code
+        await self._feed.append_external_in_transaction(session, result.run_id, event_type, payload)
+        return row

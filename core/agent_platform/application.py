@@ -144,6 +144,12 @@ class AgentApplicationService:
         adapter = self._runtime_instances.get(instance_id)
         return getattr(adapter, "kind", "OPENCODE") if adapter is not None else None
 
+    def is_company_runtime(self, instance_id: str) -> bool:
+        from core.agent_platform.opencode_runtime_adapter import OpenCodeRuntimeAdapter
+
+        adapter = self._runtime_instances.get(instance_id)
+        return bool(isinstance(adapter, OpenCodeRuntimeAdapter) and adapter.company_cloud)
+
     def validate_workflow_step(self, request: ExecutionRequest, principal) -> str | None:
         """复用业务输入、Agent 版本和实例限制，返回外部派发配置的摘要。"""
         self._resolve_request(request)
@@ -507,7 +513,14 @@ class AgentApplicationService:
             return None
         output = None
         read_error = None
-        if row.runtime_kind == "DSH":
+        personal = None
+        if row.instance_id.startswith("prd:"):
+            personal = await self._external_runs.personal_observation(run_id)
+            if personal is not None:
+                if row.terminal_status == RunStatus.SUCCEEDED.value:
+                    output = row.dsh_confirmed_result["body"] if row.dsh_confirmed_result else personal.result_text
+                read_error = row.error_code if row.observation_state == "UNKNOWN" else None
+        elif row.runtime_kind == "DSH":
             if row.dsh_confirmed_result is not None:
                 output = row.dsh_confirmed_result["body"]
             elif row.observation_state == "UNKNOWN":
@@ -558,6 +571,13 @@ class AgentApplicationService:
                 "state": resource["state"], "observed": resource.get("observed"),
                 "sdk_shutdown_ack": resource.get("shutdown_ack"),
             } if resource else None
+        if personal is not None:
+            response["cancel_reason"] = row.cancel_reason
+            response["cancel_state"] = personal.cancel_state
+            response["personal_runtime"] = {
+                "device_id": personal.device_id, "binding_revision": personal.binding_revision,
+                "operation_id": str(personal.id), "deadline": personal.deadline_at.isoformat(),
+            }
         return response
 
     async def cancel_detached_external(self, run_id: str) -> None:
@@ -566,6 +586,8 @@ class AgentApplicationService:
             return
         row = await self._external_runs.get(run_id)
         if row is None:
+            return
+        if row.instance_id.startswith("prd:"):
             return
         if row.runtime_kind == "DSH":
             adapter = next((item for item in self._runtime_instances.values() if getattr(item, "kind", None) == "DSH"), None)

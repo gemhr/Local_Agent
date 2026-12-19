@@ -44,7 +44,7 @@ type SandboxStatus = {
 }
 type Detail = Task & {
   result?: Result; configuration_revision?: number; runtime_instance_id?: string; input_digest?: string
-  resource_status?: string; cancel_reason?: string
+  resource_status?: string; cancel_reason?: string; cancel_state?: string; binding_revision?: number
   sandbox?: SandboxStatus
   workflow?: {
     approval?: Approval; steps: Step[]; status: string; current_step: string; reason?: string
@@ -433,6 +433,11 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
           }</dd></div>}
           {task.runtime_kind === 'DSH' && task.status === 'UNKNOWN' && <div><dt>结果</dt><dd>执行结果待确认</dd></div>}
           {task.cancel_reason && <div><dt>取消原因</dt><dd>{task.cancel_reason === 'REQUEST_CANCELLED' ? '用户取消请求' : task.cancel_reason}</dd></div>}
+          {task.binding_revision && <div><dt>设备绑定修订</dt><dd>{task.binding_revision}</dd></div>}
+          {task.cancel_state && <div><dt>设备取消状态</dt><dd>{({
+            REQUESTED: '已请求', PROPAGATED: '已送达设备', ACCEPTED: 'Harness 已接纳', CONFIRMED: '已确认终止',
+            UNKNOWN: '终止待确认', UNSUPPORTED: '原 Host 已失联，不支持远程终止',
+          } as Record<string, string>)[task.cancel_state] ?? task.cancel_state}</dd></div>}
           {task.configuration_revision && <div><dt>配置修订</dt><dd>{task.configuration_revision}</dd></div>}
           {task.input_digest && <div><dt>输入摘要</dt><dd className="identifier">{task.input_digest}</dd></div>}
           <div><dt>创建</dt><dd>{stamp(task.created_at)}</dd></div>

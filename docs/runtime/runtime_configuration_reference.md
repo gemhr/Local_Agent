@@ -199,6 +199,14 @@ Production 安全不变量（SERVER role）：backend 为 remote/hybrid 时 endp
 - 修复仓库应使用 `core/ci_simulation/fixtures/tlv_input/` 下的三份原始 JSON 文件初始化，按原字节提交单个初始 Git 版本，禁用换行转换，保持索引干净、无远端。每个仓库根仅接纳一个修复任务。部署时将根目录和 `.git` 设为只读，单独授予 `cases/tlv-report.json` 的写权限，OpenCode 权限只允许读取接口与目标脚本及编辑目标脚本。运行时目录和持久产物在服务端独立复核。
 - 运行 OpenCode 的环境须安装 Git。适配器在修复 Prompt 派发前向 OpenCode 核对 `/path` 的 `directory` 和 `worktree`，两者均应匹配冻结的 `workspace`。部署时默认拒绝工具，在所选 Agent 的权限中仅放行上述文件。可读写权限以该 Agent 的有效规则及操作系统权限为准。
 
+### 团队 Workspace 与个人 Connector
+
+- 团队 Workspace 的新外部执行只接受部署配置显式设置 `company_cloud: true` 的 OpenCode。该字段只能跟随 `deployment: "MANAGED"` 和非环回 HTTPS 服务端配置使用。既有 `LOCAL`、未标记 `MANAGED` 和团队 DSH 保留读取及已派发执行的原对账入口。新的任务、版本发布及未派发的外部 Workflow 步骤重新校验目标。
+- 个人设备与旧 `LOCAL_AGENT_OPENCODE_INSTANCES` 相互独立。中心部署要求 Alembic head `0062_personal_runtime_dispatch`、Redis 及可信 HTTPS 入口。本地 Connector 只从固定 origin 主动出站，可用 `--ca-file` 指定证书链。
+- `LOCAL_AGENT_PERSONAL_DSH_IMAGE` 接受单个部署批准的 Linux amd64 镜像 ID，格式为 `sha256:<64 lowercase hex>`。配置缺失时个人设备不能用 DSH Profile 连接。格式错误在启动时拒绝。该配置不修改 `LOCAL_AGENT_DSH_INSTANCE` 的中心部署语义。
+- 心跳目标间隔 15 秒，离线阈值 45 秒，单次长轮询最长 18 秒。设备需声明经支持的 Profile。OpenCode 固定版本 1.18.26，Provider 与 Model 由设备本地部署配置。DSH SDK 与 runtime 版本固定为 0.2.2rc2，并校验受信镜像、专属卷和 daemon 身份。
+- 单应用实例最多 32 个等待中的设备轮询，每台设备最多一个。设备保留一个未结算操作，全局保留最多 512 个。每个人空间最多 16 台未撤销设备。入口 Redis 限流独立于普通 Web 限流，连接槽为回执、心跳等短请求保留容量。
+
 ### DeepSeek Harness 受信实例
 
 `LOCAL_AGENT_DSH_INSTANCE` 省略时禁用 DSH。配置为单个 JSON 对象，字段如下。

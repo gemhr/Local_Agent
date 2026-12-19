@@ -134,7 +134,7 @@ class WorkflowService:
         return digest, {"definition": snapshot, "runtime_targets": list(targets),
                         **({"dsh_binding": dsh_pin} if dsh_pin else {})}
 
-    async def _resolve_published(self, principal, space_id, workflow_id, version):
+    async def _resolve_published(self, principal, space_id, workflow_id, version, *, check_policy=True):
         row = await self._repository.published_version(principal, space_id, workflow_id, version)
         if row is None:
             raise WorkflowError("WORKFLOW_PUBLISHED_VERSION_UNAVAILABLE", 404)
@@ -149,6 +149,14 @@ class WorkflowService:
             raise WorkflowError("WORKFLOW_DEFINITION_DRIFT")
         if definition.execution_mode != "SERIAL":
             raise WorkflowError("WORKFLOW_DEFINITION_DRIFT")
+        if check_policy:
+            bindings = WorkspaceRuntimeBindings(self._repository.database, self._application)
+            try:
+                async with self._repository.database.session() as session:
+                    for task in definition.tasks:
+                        await bindings.require_eligible(session, space_id, task.runtime_instance_id)
+            except WorkspaceError as exc:
+                raise WorkflowError(exc.code, exc.status_code) from None
         exact, digest, targets = self._resolve_definition(principal, definition, published=True,
                                                            dsh_pin=saved.get("dsh_binding"))
         if digest != row.definition_digest or list(targets) != saved.get("runtime_targets"):
@@ -459,11 +467,22 @@ class WorkflowService:
                     definition, digest, runtime_targets = self._resolve(principal, run.workflow_id, run.workflow_version)
                 else:
                     definition, digest, runtime_targets = await self._resolve_published(
-                        principal, run.space_id, run.workflow_id, run.workflow_version,
+                        principal, run.space_id, run.workflow_id, run.workflow_version, check_policy=False,
                     )
                 if digest != run.definition_digest or definition.approval_phase != run.approval_phase:
                     raise WorkflowError("WORKFLOW_DEFINITION_DRIFT")
                 request = self._request(definition.tasks[step.position], session_id=f"{run_id}:{step.step_id}")
+                dispatch_guard = None
+                if run.space_id is not None and request.runtime_instance_id is not None:
+                    bindings = WorkspaceRuntimeBindings(self._repository.database, self._application)
+                    async with self._repository.database.session() as session:
+                        external = await session.get(ExternalRunRow, step.platform_run_id) if step.platform_run_id else None
+                        if external is None or external.observation_state == "CREATED":
+                            await bindings.require_eligible(session, run.space_id, request.runtime_instance_id)
+                    dispatch_guard = partial(
+                        bindings.require_fixed_dispatch, principal=principal, space_id=run.space_id,
+                        instance_id=request.runtime_instance_id,
+                    )
                 if definition.result_binding == CI_REPAIR_BINDING:
                     if run.repair_baseline is None:
                         raise WorkflowError("CI_REPAIR_BASELINE_DRIFT")
@@ -506,7 +525,7 @@ class WorkflowService:
                         request = replace(request, input=step.bound_input)
                         if step.platform_run_id is None:
                             artifacts.verify_frozen_input(workspace, run, steps[0], request.input)
-            except WorkflowError as exc:
+            except (WorkflowError, WorkspaceError) as exc:
                 await self._repository.pause(run_id, step.position, exc.code)
                 return
             except (AgentApplicationError, AuthError, artifacts.WorkflowArtifactError) as exc:
@@ -551,6 +570,7 @@ class WorkflowService:
                             replace(request, run_id=step.platform_run_id), memory_access_context=access,
                             retrieval_cache_authz_domain=principal.authz_domain_id, require_new_run=True,
                             workflow_dispatch_token=step.dispatch_token,
+                            **({"before_dispatch": dispatch_guard} if dispatch_guard is not None else {}),
                             **({"adaptive_route": route} if route is not None else {}),
                         )
                 except (AgentApplicationError, AuthError, ChatRuntimeTransportError, CIError, artifacts.WorkflowArtifactError,

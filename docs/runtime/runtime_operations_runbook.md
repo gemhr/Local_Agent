@@ -25,6 +25,22 @@
 
 ## Health / Metrics / Trace
 
+### 个人设备接入和恢复
+
+先按 `.ai/setup.md` 准备中心服务、隔离或正式 PostgreSQL、Redis 以及固定 HTTPS 入口，再升级至 `0062_personal_runtime_dispatch`。在 `/workspace` 的个人空间 Runtime 页生成一次性配对码。使用现有本机密钥源注入 OpenCode Basic Auth 密码或 DSH Provider 凭证。
+
+```powershell
+uv run python -m core.agent_platform.personal_connector --origin https://agentcore.example --ca-file agentcore-ca.pem --harness OPENCODE --workspace C:/AgentWork --provider deepseek --model deepseek-flash --pair
+```
+
+OpenCode 服务仅监听设备环回，使用 1.18.26，配置明确禁止工作区工具并使用已批准的 Provider/Model。DSH 使用 `--harness DSH --dsh-image <sha256:...> --dsh-volume <localagent-dsh-...> --dsh-volume-id <UUID>`。部署端批准相同镜像 ID，设备使用带 `localagent.dsh.workspace-id` 标签的专用本地卷，按现有 SDK Host 要求准备 `out` 目录。DSH Provider 凭证只交给设备上的 SDK Host。
+
+输入配对码后在原个人空间启用该设备，再保存绑定设备的 Agent 并创建文本任务。凭证通过设备 Connector 的密钥源传递。需跨进程重启时，通过 Connector 配对 API 把设备凭证写入现有本机密钥存储，再为新进程注入 `LOCAL_AGENT_CONNECTOR_DEVICE_CREDENTIAL`。CLI 交互配对只在当前进程保留凭证。轮换后重新配对可保持同一设备的未失效绑定。
+
+用 Ctrl+C 停止 Connector。已获启动授权的任务可能仍持有原 Harness 执行。中心状态进入待核实后，使用同一设备、原执行配置和原端侧 SQLite 台账重新连接。保留 `~/.agentcore-connector/` 中与该工作区对应的台账。不能凭进程退出或重新配对就重发提示词。个人设备永久撤销后，旧凭证和旧代际不允许继续结算。由于 DSH SDK 无冷启动原 Turn 查询，丢失原 Host 和本地确认结果时保留 UNKNOWN。
+
+遇到证书错误时核对唯一 origin、证书链和主机名。遇到 `PERSONAL_RUNTIME_STALE_GENERATION` 时，用当前设备凭证重新建立连接。工作区忙通常表示原操作仍待证实，先检查原 Session、Message/Turn、端侧记录及中心 Run。设备心跳停止后，中心约 45 秒将其显示为离线，并拒绝新任务。
+
 - Observability health：`status`、`dropped_records`、`logger_failures`、`metrics_failures`、`worker_failures`、`duplicate_records`、`record_failures`、`flush_failures`、`last_safe_error_code`。
 - Trace health：`active_span_count`、`completed_span_count`、`dropped_span_count`、`start_failures`、`end_failures`、`flush_failures`、`status`、`last_safe_error_code`。
 - Runtime gauges：`runtime_active_runs`、`runtime_active_steps`、`runtime_detached_tool_workers`、`runtime_detached_retrieval_workers`、`runtime_blocking_executor_active`、`runtime_blocking_executor_pending`、`runtime_event_channel_buffered`、`runtime_circuit_breakers_open`。

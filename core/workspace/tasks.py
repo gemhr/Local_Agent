@@ -20,7 +20,8 @@ from core.sandbox.worker.workspace_bundle import pack, WorkspaceInvalid
 
 
 class WorkspaceTasks:
-    def __init__(self, database, application, workflow, authorization, supervisor, admission_gate, sandbox_manager=None):
+    def __init__(self, database, application, workflow, authorization, supervisor, admission_gate, sandbox_manager=None,
+                 personal_dispatch=None):
         self.database = database
         self.application = application
         self.workflow = workflow
@@ -29,6 +30,7 @@ class WorkspaceTasks:
         self.admission_gate = admission_gate
         self.runtime_bindings = WorkspaceRuntimeBindings(database, application)
         self.sandbox_manager = sandbox_manager
+        self.personal_dispatch = personal_dispatch
 
     @staticmethod
     def _run_view(row):
@@ -117,9 +119,13 @@ class WorkspaceTasks:
                     attempt_id = str(payload.request_id)
                     request = replace(request, run_id=attempt_id, session_id=attempt_id)
                     configuration["evaluation"] = evaluation
-                slot = await self.supervisor.try_acquire_slot()
-                if slot is None:
-                    raise WorkspaceError("WORKSPACE_RUNTIME_BUSY", 503, "Runtime capacity is full. Retry this request.")
+                personal = (configuration.get("agent_config") or {}).get("personal_runtime")
+                if personal and (evaluation is not None or payload.sandbox or self.personal_dispatch is None):
+                    raise WorkspaceError("PERSONAL_RUNTIME_DISPATCH_UNAVAILABLE", 409, "当前任务不允许个人设备派发")
+                if not personal:
+                    slot = await self.supervisor.try_acquire_slot()
+                    if slot is None:
+                        raise WorkspaceError("WORKSPACE_RUNTIME_BUSY", 503, "Runtime capacity is full. Retry this request.")
                 access = MemoryAccessContext.from_principal(principal, request.agent_id, request.session_id)
                 row = WorkspaceAgentSubmissionRow(
                     run_id=request.run_id, request_id=payload.request_id, space_id=space_id,
@@ -132,7 +138,11 @@ class WorkspaceTasks:
                 await ObjectAuthorizationService.bind_new_in_transaction(
                     session, principal, "CONVERSATION", access.conversation_id, space_id=space_id,
                 )
+                if personal:
+                    await self.personal_dispatch.enqueue(session, principal, space_id, request, configuration, access)
                 session.add(row)
+                if personal:
+                    return self._run_view(row)
             await self.authorization.authorize(principal, "RUN", request.run_id, AuthorizationAction.PROCESS)
             if not self.admission_gate.accepts_new_runs:
                 raise WorkspaceError("RUNTIME_SHUTTING_DOWN", 503, "Runtime is shutting down.")
@@ -147,6 +157,11 @@ class WorkspaceTasks:
                     snapshot=configuration,
                 )
                 options["workspace_volume_generation"] = configuration["runtime_environment"].get("volume_generation")
+            elif configuration["runtime_instance_id"] is not None:
+                options["before_dispatch"] = partial(
+                    self.runtime_bindings.require_fixed_dispatch, principal=principal, space_id=space_id,
+                    instance_id=configuration["runtime_instance_id"],
+                )
             stream = self.application.stream(
                 request, memory_access_context=access, retrieval_cache_authz_domain=principal.authz_domain_id,
                 require_new_run=payload.runtime_kind == "NATIVE", **options,
@@ -169,8 +184,13 @@ class WorkspaceTasks:
                 await stream.aclose()
 
     async def _resolve_agent(self, session, principal, space_id, payload):
+        config = None
+        if payload.config_id is not None:
+            config = await WorkspaceConfiguration.agent_in_space(session, principal, space_id, payload.config_id)
+            _check_revision(config.revision, payload.expected_revision)
         target_id = payload.runtime_instance_id
-        kind = self.application.runtime_kind(target_id)
+        personal = config.personal_runtime if config is not None else None
+        kind = personal["harness"] if personal else self.application.runtime_kind(target_id)
         binding = adapter = None
         if kind is None and target_id is not None:
             try:
@@ -180,12 +200,10 @@ class WorkspaceTasks:
             else:
                 binding, adapter = await self.runtime_bindings.resolve(session, principal, space_id, binding_id)
                 kind, target_id = adapter.kind, binding.target_id
-        if kind != payload.runtime_kind or (kind == "DSH" and binding is None):
+        if kind != payload.runtime_kind or (kind == "DSH" and binding is None and not personal):
             raise AgentApplicationError("RUNTIME_INSTANCE_UNAVAILABLE", "Runtime 实例不可用于此工作台任务")
         snapshot = {"runtime_kind": kind, "runtime_instance_id": payload.runtime_instance_id}
-        if payload.config_id is not None:
-            config = await WorkspaceConfiguration.agent_in_space(session, principal, space_id, payload.config_id)
-            _check_revision(config.revision, payload.expected_revision)
+        if config is not None:
             agent = self.application.workspace_text_agent(config.base_agent_id, config.base_agent_version)
             text = f"配置任务指令\n{config.instructions}\n\n本次任务说明\n{payload.input}"
             snapshot["agent_config"] = {
@@ -223,6 +241,7 @@ class WorkspaceTasks:
                 runtime_purpose="AGENT_TEXT",
             )
         elif target_id is not None:
+            await self.runtime_bindings.require_eligible(session, space_id, target_id)
             snapshot["runtime_target_digest"] = self.application.require_workspace_instance(
                 payload.runtime_instance_id, principal, "AGENT_TEXT", space_id=space_id,
             )

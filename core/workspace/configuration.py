@@ -7,7 +7,8 @@ from sqlalchemy import select
 
 from core.agent_platform.contracts import CI_REPAIR_BINDING
 from core.auth import AUTHORIZATION_OBJECT_NOT_OWNED, AuthError
-from core.persistence.models import WorkspaceAgentRow, WorkspaceWorkflowRow, WorkflowVersionRow
+from core.persistence.models import SpaceRow, WorkspaceAgentRow, WorkspaceWorkflowRow, WorkflowVersionRow
+from core.workspace.personal_runtime_devices import PersonalRuntimeDevices
 from core.workspace.service import WorkspaceError, WorkspaceService
 from core.workspace.runtime_bindings import WorkspaceRuntimeBindings
 
@@ -29,14 +30,15 @@ class WorkspaceConfiguration:
 
     async def get_catalog(self, principal, space_id):
         async with self.database.session() as session:
-            await WorkspaceService.require_access_in_session(session, principal, space_id)
+            access = await WorkspaceService.require_access_in_session(session, principal, space_id)
         agent = self.application.workspace_text_agent()
         targets = self.application.workspace_targets(principal, space_id)
         return {
             "agents": [{
                 "id": agent.agent_id, "version": agent.agent_version, "name": agent.display_name,
                 "runtime_kinds": ["NATIVE", "OPENCODE"] + (["DSH"] if any(
-                    adapter.kind == "DSH" for adapter in targets.values()
+                    adapter.kind == "DSH" and self.runtime_bindings.execution_eligible(access.space, key)
+                    for key, adapter in targets.items()
                 ) else []), "input_type": "text",
                 "output_type": "text", "supports_configuration": True,
             }],
@@ -45,13 +47,16 @@ class WorkspaceConfiguration:
 
     async def get_runtimes(self, principal, space_id):
         async with self.database.session() as session:
-            await WorkspaceService.require_access_in_session(session, principal, space_id)
+            access = await WorkspaceService.require_access_in_session(session, principal, space_id)
         approved_artifact_instances = {self._template_view(item)["fixed_runtime_instance_id"] for item in self.templates.values()}
         fixed = [
             item for item in self.application.workspace_runtime_instances(principal, space_id)
             if not {"WORKFLOW_CI_ARTIFACT", "WORKFLOW_CI_REPAIR"}.intersection(item["purposes"])
             or item["id"] in approved_artifact_instances
         ]
+        for item in fixed:
+            if item["kind"] != "NATIVE" and not self.runtime_bindings.execution_eligible(access.space, item["id"]):
+                item.update(status="LEGACY_DISABLED", purposes=[])
         bindings = (await self.runtime_bindings.list(principal, space_id))["bindings"]
         return fixed + [item for item in bindings if item["can_execute"]]
 
@@ -94,6 +99,7 @@ class WorkspaceConfiguration:
             "revision": row.revision, "name": row.name, "description": row.description,
             "base_agent_id": row.base_agent_id, "base_agent_version": row.base_agent_version,
             "instructions": row.instructions,
+            **({"personal_runtime": row.personal_runtime} if row.personal_runtime else {}),
         }
 
     @staticmethod
@@ -117,7 +123,12 @@ class WorkspaceConfiguration:
         async with self.database.transaction() as session:
             await WorkspaceService.require_write_access_in_session(session, principal, space_id, manage=True)
             self.application.workspace_text_agent(payload.base_agent_id, payload.base_agent_version)
-            values = payload.model_dump(exclude={"expected_revision"})
+            values = payload.model_dump(exclude={"expected_revision", "personal_runtime"})
+            if "personal_runtime" in payload.model_fields_set:
+                values["personal_runtime"] = (
+                    await PersonalRuntimeDevices.freeze_binding(session, principal, space_id, payload.personal_runtime)
+                    if payload.personal_runtime else None
+                )
             if agent_id is None:
                 row = WorkspaceAgentRow(
                     id=uuid4(), space_id=space_id, tenant_id=principal.tenant_id, owner_user_id=principal.user_id,
@@ -144,9 +155,12 @@ class WorkspaceConfiguration:
             WorkflowVersionRow.workflow_id == row.id, WorkflowVersionRow.definition_snapshot.is_not(None),
         ))).all()
         releases = []
+        space = await session.get(SpaceRow, row.space_id)
         for version in sorted(versions, key=lambda item: int(item.workflow_version), reverse=True):
             snapshot = version.definition_snapshot
             definition = snapshot["definition"]
+            legacy = any(not self.runtime_bindings.execution_eligible(space, task["runtime_instance_id"])
+                         for task in definition["tasks"])
             releases.append({
                 "version": version.workflow_version, "name": snapshot["name"], "description": snapshot["description"],
                 "definition_digest": version.definition_digest, "requires_ci_input": definition["result_binding"] is not None,
@@ -154,6 +168,7 @@ class WorkspaceConfiguration:
                     next(task["runtime_instance_id"] for task in definition["tasks"] if task["runtime_kind"] == "OPENCODE")),
                 "approval_phase": definition["approval_phase"],
                 "steps": definition["tasks"],
+                **({"legacy_target": True} if legacy else {}),
             })
         return {
             "id": row.id, "space_id": row.space_id, "template_id": row.template_id, "template_version": row.template_version,
@@ -180,9 +195,14 @@ class WorkspaceConfiguration:
 
     async def copy_workflow(self, principal, space_id, payload):
         async with self.database.transaction() as session:
-            await WorkspaceService.require_write_access_in_session(session, principal, space_id, manage=True)
+            access = await WorkspaceService.require_write_access_in_session(session, principal, space_id, manage=True)
             template = self._template(payload.template_id, payload.template_version)
             external = next(task for task in template.tasks if task.runtime_kind in {"OPENCODE", "DSH"})
+            purpose = self._template_view(template)
+            if access.space.kind != "PERSONAL":
+                if external.runtime_kind == "DSH":
+                    raise WorkspaceError("WORKSPACE_RUNTIME_LEGACY_TARGET", 409, "团队空间不允许 DSH Workflow")
+                await self.runtime_bindings.require_eligible(session, space_id, purpose["fixed_runtime_instance_id"])
             native = next(task for task in template.tasks if task.runtime_kind == "NATIVE")
             draft = {"name": payload.name, "description": "", "runtime_instance_id": None,
                      "external_instruction": external.instruction, "native_instruction": native.instruction}
@@ -210,6 +230,7 @@ class WorkspaceConfiguration:
                 if purpose == "DSH_WORKFLOW_CI_ARTIFACT":
                     await self.runtime_bindings.freeze_dsh_workflow(session, principal, space_id, payload.runtime_instance_id)
                 else:
+                    await self.runtime_bindings.require_eligible(session, space_id, payload.runtime_instance_id)
                     self.application.require_workspace_instance(payload.runtime_instance_id, principal, purpose)
             row.draft = {
                 "name": payload.name, "description": payload.description, "runtime_instance_id": payload.runtime_instance_id,
@@ -224,8 +245,6 @@ class WorkspaceConfiguration:
             await WorkspaceService.require_write_access_in_session(session, principal, space_id, manage=True)
             row = await self._workflow_in_space(session, principal, space_id, workflow_id)
             _check_revision(row.revision, revision)
-            if row.published_revision == revision:
-                return await self._workflow_view(session, row, True)
             template = self._template(row.template_id, row.template_version)
             draft = row.draft
             if not draft["runtime_instance_id"]:
@@ -238,6 +257,9 @@ class WorkspaceConfiguration:
             if tasks[0].runtime_kind == "DSH":
                 dsh_pin = await self.runtime_bindings.freeze_dsh_workflow(session, principal, space_id, instance_id)
                 instance_id = dsh_pin["runtime_target_id"]
+            await self.runtime_bindings.require_eligible(session, space_id, instance_id)
+            if row.published_revision == revision:
+                return await self._workflow_view(session, row, True)
             if template.result_binding != CI_REPAIR_BINDING:
                 external, native = tasks
                 tasks = (

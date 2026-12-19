@@ -31,6 +31,9 @@ from core.agent_router import AgentRouter
 from core.workspace.http import router as workspace_router
 from core.workspace.configuration import WorkspaceConfiguration
 from core.workspace.execution_http import router as workspace_execution_router
+from core.workspace.personal_runtime_devices import PersonalRuntimeDevices
+from core.workspace.personal_runtime_dispatch import PersonalRuntimeDispatch
+from core.workspace.personal_runtime_http import connector_router, workspace_router as personal_runtime_router
 from core.workspace.observation_http import router as workspace_observation_router
 from core.workspace.service import WorkspaceError, WorkspaceService
 from core.workspace.evaluation_client import EvaluationClient
@@ -788,6 +791,16 @@ async def lifespan(app: FastAPI):
     )
     app.state.rate_limiter = RedisTokenBucketRateLimiter(
         redis_service.client, settings, observability=observability_service
+    )
+    app.state.connector_ingress_limiter = RedisTokenBucketRateLimiter(
+        redis_service.client,
+        dataclasses.replace(settings, rate_limit_enabled=True, rate_limit_capacity=120, rate_limit_refill_rate=40),
+        observability=observability_service,
+    )
+    app.state.connector_identity_limiter = RedisTokenBucketRateLimiter(
+        redis_service.client,
+        dataclasses.replace(settings, rate_limit_enabled=True, rate_limit_capacity=30, rate_limit_refill_rate=6),
+        observability=observability_service,
     )
     app.state.component_readiness = ComponentReadinessService(
         persistence_database, settings, redis_client=redis_service.client
@@ -1796,10 +1809,23 @@ async def lifespan(app: FastAPI):
     app.state.workspace_configuration = WorkspaceConfiguration(
         persistence_database, agent_application_service, workflow_service, compiled_agent_catalog.workflows,
     )
+    app.state.personal_runtime_devices = (
+        None if app.state.ci_evaluation_only else PersonalRuntimeDevices(
+            persistence_database, dsh_allowed_image=settings.personal_dsh_image,
+        )
+    )
+    app.state.personal_runtime_dispatch = (
+        None if app.state.ci_evaluation_only else
+        PersonalRuntimeDispatch(
+            persistence_database, app.state.personal_runtime_devices, external_runs,
+            dsh_allowed_image=settings.personal_dsh_image,
+        )
+    )
     app.state.workspace_tasks = WorkspaceTasks(
         persistence_database, agent_application_service, workflow_service, app.state.authorization_service,
         app.state.run_execution_supervisor, runtime_services.admission_gate,
         sandbox_manager if sandbox_tools_enabled else None,
+        personal_dispatch=app.state.personal_runtime_dispatch,
     )
     app.state.client_event_feed = runtime_services.client_event_feed
     from core.incidents.baseband_quality import load_configuration as load_baseband_quality
@@ -1848,7 +1874,16 @@ async def lifespan(app: FastAPI):
                 persistence_database, engines[ModelProfileId.REMOTE_ADVANCED],
                 configured_model(settings), os.environ["LOCAL_AGENT_STAGE13_SCOPE"],
             )
-        yield
+        personal_recovery = (
+            asyncio.create_task(app.state.personal_runtime_dispatch.maintain())
+            if app.state.personal_runtime_dispatch is not None else None
+        )
+        try:
+            yield
+        finally:
+            if personal_recovery is not None:
+                personal_recovery.cancel()
+                await asyncio.gather(personal_recovery, return_exceptions=True)
     finally:
         if app.state.evaluation_client is not None:
             await app.state.evaluation_client.close()
@@ -1897,6 +1932,8 @@ async def lifespan(app: FastAPI):
         app.state.agent_application_service = None
         app.state.workflow_service = None
         app.state.workspace_configuration = None
+        app.state.personal_runtime_devices = None
+        app.state.personal_runtime_dispatch = None
         app.state.workspace_tasks = None
         app.state.agent_registry = None
         app.state.agent_catalog = None
@@ -4112,6 +4149,18 @@ async def cancel_run_endpoint(
     await _authorize_run(request, run_id, AuthorizationAction.CANCEL)
     external_runs = getattr(app.state, "external_runs", None)
     external_run = await external_runs.get(run_id) if external_runs is not None else None
+    if external_run is not None and external_run.instance_id.startswith("prd:"):
+        principal = request.state.principal
+        if (
+            principal.principal_kind != "HUMAN" or external_run.tenant_id != principal.tenant_id
+            or external_run.user_id != str(principal.user_id)
+        ):
+            raise AuthError(AUTHORIZATION_FORBIDDEN, 403)
+        dispatch = request.app.state.personal_runtime_dispatch
+        if dispatch is None:
+            raise WorkspaceError("PERSONAL_RUNTIME_UNAVAILABLE", 503, "个人设备派发不可用")
+        requested = await dispatch.cancel(run_id)
+        return {"status": "cancellation_requested" if requested else "already_completed", "run_id": run_id}
     if external_run is not None and external_run.terminal_status is not None:
         return {"status": "already_completed", "run_id": run_id}
     service = require_service()
@@ -4241,8 +4290,10 @@ v1_router.include_router(workspace_router)
 v1_router.include_router(workspace_chat_router)
 v1_router.include_router(workspace_evaluation_router)
 v1_router.include_router(workspace_execution_router)
+v1_router.include_router(personal_runtime_router)
 v1_router.include_router(workspace_observation_router)
 app.include_router(v1_router)
+app.include_router(connector_router)
 app.include_router(workspace_evaluation_worker_router)
 
 _WORKSPACE_DIST = FilePath(__file__).resolve().parent / "web" / "dist"

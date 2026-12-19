@@ -116,6 +116,8 @@ async def _freeze_agent(state, binding, principal, selection):
         return canonical_payload_digest(args), args
     async with state.workspace_service.database.session() as session:
         config = await WorkspaceConfiguration.agent_in_space(session, principal, binding.space, config_id)
+        if config.personal_runtime:
+            raise WorkspaceError("EVALUATION_TARGET_UNAVAILABLE", 422, "评测不允许使用个人设备")
         if str(config.revision) != selection.version:
             raise WorkspaceError("EVALUATION_TARGET_DRIFT", 409, "已冻结的 Agent 修订不可执行")
         snapshot = {**WorkspaceConfiguration.agent_view(config), "id": str(config.id),

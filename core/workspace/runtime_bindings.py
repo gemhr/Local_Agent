@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from core.agent_platform.runtime_adapter import RuntimeAdapterError
 from core.auth import AUTHORIZATION_FORBIDDEN, AUTHORIZATION_OBJECT_NOT_OWNED, AuthError
-from core.persistence.models import ExternalRunRow, WorkspaceAgentSubmissionRow, WorkspaceRuntimeBindingRow
+from core.persistence.models import ExternalRunRow, SpaceRow, WorkspaceAgentSubmissionRow, WorkspaceRuntimeBindingRow
 from core.workspace.service import WorkspaceError, WorkspaceService
 
 
@@ -15,6 +15,23 @@ class WorkspaceRuntimeBindings:
     def __init__(self, database, application):
         self.database = database
         self.application = application
+
+    def execution_eligible(self, space, instance_id):
+        return instance_id is None or space.kind == "PERSONAL" or self.application.is_company_runtime(instance_id)
+
+    async def require_eligible(self, session, space_id, instance_id):
+        if instance_id is None or space_id is None:
+            return
+        space = await session.get(SpaceRow, space_id)
+        if space is None or not self.execution_eligible(space, instance_id):
+            raise WorkspaceError("WORKSPACE_RUNTIME_LEGACY_TARGET", 409, "历史 Runtime 已禁止新执行，请选择合规目标")
+
+    async def require_fixed_dispatch(self, session, *, principal, space_id, instance_id):
+        try:
+            await WorkspaceService.require_access_in_session(session, principal, space_id)
+            await self.require_eligible(session, space_id, instance_id)
+        except (AuthError, WorkspaceError) as exc:
+            raise RuntimeAdapterError(exc.code, "工作台运行目标不可用") from None
 
     @staticmethod
     def target_view(target_id, adapter):
@@ -27,8 +44,9 @@ class WorkspaceRuntimeBindings:
             "approved": True,
         }
 
-    async def _binding_view(self, session, row, adapter, principal, role):
+    async def _binding_view(self, session, row, adapter, principal, access):
         available = adapter is not None and adapter.workspace_revision == row.target_revision
+        eligible = self.execution_eligible(access.space, row.target_id)
         checked = (row.environment or {}).get("passed") is True
         submissions = WorkspaceAgentSubmissionRow
         last = await session.scalar(select(ExternalRunRow).join(
@@ -41,8 +59,9 @@ class WorkspaceRuntimeBindings:
             **(self.target_view(row.target_id, adapter) if adapter is not None else {}),
             "id": str(row.id), "target_id": row.target_id, "name": row.name,
             "space_id": row.space_id, "revision": row.target_revision, "approved": available,
-            "enabled": row.enabled, "can_execute": available and checked and row.enabled,
-            "can_manage": role in {"OWNER", "ADMIN"} or row.owner_user_id == principal.user_id,
+            "enabled": row.enabled, "can_execute": eligible and available and checked and row.enabled,
+            "legacy_target": not eligible,
+            "can_manage": access.role in {"OWNER", "ADMIN"} or row.owner_user_id == principal.user_id,
             "environment": row.environment, "last_execution": (
                 last.terminal_status or last.observation_state if last is not None else None
             ),
@@ -58,8 +77,9 @@ class WorkspaceRuntimeBindings:
                 WorkspaceRuntimeBindingRow.removed_at.is_(None),
             ).order_by(WorkspaceRuntimeBindingRow.created_at))
             return {
-                "targets": [self.target_view(key, adapter) for key, adapter in targets.items()],
-                "bindings": [await self._binding_view(session, row, targets.get(row.target_id), principal, access.role)
+                "targets": [self.target_view(key, adapter) for key, adapter in targets.items()
+                            if self.execution_eligible(access.space, key)],
+                "bindings": [await self._binding_view(session, row, targets.get(row.target_id), principal, access)
                              for row in rows],
             }
 
@@ -86,6 +106,7 @@ class WorkspaceRuntimeBindings:
     async def check(self, principal, space_id, binding_id):
         async with self.database.transaction() as session:
             row, _ = await self._manage(session, principal, space_id, binding_id)
+            await self.require_eligible(session, space_id, row.target_id)
             adapter = self._target(principal, space_id, row.target_id)
             revision = row.target_revision
             if adapter.workspace_revision != revision:
@@ -100,12 +121,13 @@ class WorkspaceRuntimeBindings:
             if current.workspace_revision != row.target_revision or row.target_revision != revision:
                 raise WorkspaceError("WORKSPACE_RUNTIME_DRIFT", 409, "运行目标已变更，请重新绑定")
             row.environment = {**facts, "checked_at": datetime.now(UTC).isoformat(), "revision": revision}
-            return await self._binding_view(session, row, current, principal, access.role)
+            return await self._binding_view(session, row, current, principal, access)
 
     async def mutate(self, principal, space_id, *, binding_id=None, payload=None, operation):
         async with self.database.transaction() as session:
             if operation == "create":
                 access = await WorkspaceService.require_write_access_in_session(session, principal, space_id)
+                await self.require_eligible(session, space_id, payload.target_id)
                 adapter = self._target(principal, space_id, payload.target_id)
                 row = WorkspaceRuntimeBindingRow(
                     id=uuid4(), space_id=space_id, tenant_id=principal.tenant_id, owner_user_id=principal.user_id,
@@ -119,6 +141,7 @@ class WorkspaceRuntimeBindings:
                     row.enabled = False
                     row.removed_at = datetime.now(UTC)
                     return
+                await self.require_eligible(session, space_id, row.target_id)
                 adapter = self.application.workspace_targets(principal, space_id).get(row.target_id)
                 if payload.enabled and (
                     adapter is None or adapter.workspace_revision != row.target_revision
@@ -126,10 +149,11 @@ class WorkspaceRuntimeBindings:
                 ):
                     raise WorkspaceError("WORKSPACE_RUNTIME_UNAVAILABLE", 409, "实例需要通过当前目标环境检查")
                 row.name, row.enabled = payload.name, payload.enabled
-            return await self._binding_view(session, row, adapter, principal, access.role)
+            return await self._binding_view(session, row, adapter, principal, access)
 
     async def resolve(self, session, principal, space_id, binding_id):
         row = await self._row(session, principal, space_id, binding_id)
+        await self.require_eligible(session, space_id, row.target_id)
         adapter = self._target(principal, space_id, row.target_id)
         if adapter.workspace_revision != row.target_revision:
             raise WorkspaceError("WORKSPACE_RUNTIME_DRIFT", 409, "运行目标已变更，请重新绑定")

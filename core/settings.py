@@ -112,6 +112,7 @@ class OpenCodeInstanceSettings:
     use_instance_tool_permissions: bool = False
     repair_repository: str | None = None
     workspace_spaces: frozenset[uuid.UUID] = frozenset()
+    company_cloud: bool = False
 
 
 @dataclass(frozen=True)
@@ -214,7 +215,7 @@ def _env_opencode_instances() -> tuple[OpenCodeInstanceSettings, ...]:
         raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "EXPECTED_LIST")
 
     required = {"instance_id", "deployment", "base_url", "workspace", "password_env"}
-    structured = {"allowed_principals", "use_instance_tool_permissions", "repair_repository", "workspace_spaces"}
+    structured = {"allowed_principals", "use_instance_tool_permissions", "repair_repository", "workspace_spaces", "company_cloud"}
     optional = {"username", "provider_id", "model_id", "agent"} | structured
     instances = {}
     for entry in entries:
@@ -250,6 +251,9 @@ def _env_opencode_instances() -> tuple[OpenCodeInstanceSettings, ...]:
             or (url.scheme == "http" and not loopback)
         ):
             raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "INVALID_ENDPOINT")
+        company_cloud = entry.get("company_cloud", False)
+        if type(company_cloud) is not bool or (company_cloud and (deployment != "MANAGED" or url.scheme != "https" or loopback)):
+            raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, name, "INVALID_COMPANY_CLOUD_TARGET")
 
         workspace = entry["workspace"]
         if "\x00" in workspace or not (
@@ -290,6 +294,7 @@ def _env_opencode_instances() -> tuple[OpenCodeInstanceSettings, ...]:
             use_instance_tool_permissions=use_instance_tool_permissions,
             repair_repository=repair_repository,
             workspace_spaces=workspace_spaces,
+            company_cloud=company_cloud,
         )
     return tuple(instances.values())
 
@@ -1021,6 +1026,7 @@ class Settings:
     reconciliation_max_concurrency: int = 4
     opencode_instances: tuple[OpenCodeInstanceSettings, ...] = ()
     dsh_instance: DshInstanceSettings | None = None
+    personal_dsh_image: str | None = None
 
     @classmethod
     def load(cls) -> "Settings":
@@ -1500,6 +1506,11 @@ class Settings:
 
         opencode_instances = _env_opencode_instances()
         dsh_instance = _env_dsh_instance()
+        personal_dsh_image = os.getenv("LOCAL_AGENT_PERSONAL_DSH_IMAGE")
+        if personal_dsh_image is not None and not re.fullmatch(r"sha256:[0-9a-f]{64}", personal_dsh_image):
+            raise SettingsValidationError(
+                SETTINGS_VALIDATION_ERROR, "LOCAL_AGENT_PERSONAL_DSH_IMAGE", "INVALID_IMAGE_DIGEST",
+            )
         if dsh_instance is not None and any(instance.instance_id == dsh_instance.instance_id for instance in opencode_instances):
             raise SettingsValidationError(SETTINGS_VALIDATION_ERROR, "LOCAL_AGENT_DSH_INSTANCE", "DUPLICATE_INSTANCE_ID")
 
@@ -1805,4 +1816,5 @@ class Settings:
             ),
             opencode_instances=opencode_instances,
             dsh_instance=dsh_instance,
+            personal_dsh_image=personal_dsh_image,
         )

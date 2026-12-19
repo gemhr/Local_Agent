@@ -51,6 +51,7 @@ async def test_evaluation_frozen_workflow_replays_the_same_published_run(clean_d
     owner, app, services, _, adapter, instance, _, build, _, supervisor, authz = await setup_text(
         clean_database, tmp_path, upstream, capacity=1,
     )
+    adapter._instance = replace(instance, deployment="MANAGED", base_url="https://company-runtime.example", company_cloud=True)
     workflow = build()
     config = WorkspaceConfiguration(clean_database, app, workflow, TEMPLATES)
     spaces = WorkspaceService(clean_database)
@@ -115,7 +116,7 @@ async def test_workspace_runtime_binding_freezes_dispatch_and_preserves_history(
         clean_database, tmp_path, lambda _: httpx.Response(500), capacity=1,
     )
     workspace = WorkspaceService(clean_database)
-    space = (await workspace.create_team(owner, "Approved")).space.id
+    space = (await workspace.list_spaces(owner))[0].space.id
     shared = (await workspace.create_team(owner, "Shared")).space.id
     blocked = (await workspace.create_team(owner, "Unapproved")).space.id
     monkeypatch.setenv("DEEPSEEK_API_KEY", "synthetic")
@@ -159,9 +160,10 @@ async def test_workspace_runtime_binding_freezes_dispatch_and_preserves_history(
 
     try:
         async with client:
-            for space_id, expected in ((blocked, 403), (shared, 201)):
+            for space_id, expected in ((blocked, 409), (shared, 409)):
                 response = await client.post(f"/api/v1/spaces/{space_id}/runtime-bindings", headers=token, json=binding)
                 assert response.status_code == expected
+                assert response.json()["error"]["code"] == "WORKSPACE_RUNTIME_LEGACY_TARGET"
             created = await client.post(prefix + "/runtime-bindings", headers=token, json=binding)
             assert created.status_code == 201, created.text
             binding_id = created.json()["id"]
@@ -289,6 +291,11 @@ async def test_workspace_checks_trusted_runtime_kind_before_admission_and_on_ret
             assert slot_attempts == 0 and dsh_starts == 1 and host.prompts == [task["input"]]
 
             valid = {**task, "request_id": str(uuid4()), "runtime_instance_id": opencode.instance_id}
+            legacy = await client.post(path, headers=headers(owner), json=valid)
+            assert (legacy.status_code, legacy.json()["error"]["code"]) == (409, "WORKSPACE_RUNTIME_LEGACY_TARGET")
+            assert opencode_prompts == []
+            opencode = replace(opencode, deployment="MANAGED", base_url="https://company-runtime.example", company_cloud=True)
+            monkeypatch.setattr(adapter, "_instance", opencode)
             accepted = await client.post(path, headers=headers(owner), json=valid)
             assert accepted.status_code == 202, accepted.text
             accepted_id = accepted.json()["run_id"]
@@ -429,6 +436,7 @@ async def test_published_text_workflow_resolves_original_instructions_after_new_
     owner, app, services, _, adapter, instance, model, build, _, supervisor, authz = await setup_text(
         clean_database, tmp_path, upstream, capacity=1,
     )
+    adapter._instance = replace(instance, deployment="MANAGED", base_url="https://company-runtime.example", company_cloud=True)
     service, restarted = build(), build()
     mount(monkeypatch, clean_database, authz, app, supervisor, services.admission_gate, service)
     space = (await WorkspaceService(clean_database).create_team(owner, "Workflow Team")).space
@@ -466,13 +474,25 @@ async def test_published_text_workflow_resolves_original_instructions_after_new_
             })).status_code == 200
             v2 = await client.post(f"{draft_path}/publish", headers=headers(owner), json={"expected_revision": 3})
             assert [version["version"] for version in v2.json()["versions"]] == ["2", "1"]
+            approved_instance = adapter._instance
+            monkeypatch.setattr(adapter, "_instance", replace(approved_instance, company_cloud=False))
+            historical = await client.get(draft_path, headers=headers(owner))
+            assert historical.status_code == 200 and historical.json()["versions"][0]["legacy_target"]
+            denied = await client.post(f"{path}/tasks", headers=headers(owner), json={**task, "request_id": str(uuid4())})
+            assert (denied.status_code, denied.json()["error"]["code"]) == (409, "WORKSPACE_RUNTIME_LEGACY_TARGET")
         await service.close()
         supervisor.release_slot(slot)
         slot = None
+        await restarted.resume(owner, run_id)
+        legacy_paused = await _when(restarted, owner, run_id, lambda view: view["status"] == "PAUSED")
+        assert legacy_paused["reason"] == "WORKSPACE_RUNTIME_LEGACY_TARGET" and not sent
+        if worker := restarted._workers.get(run_id):
+            await worker
+        monkeypatch.setattr(adapter, "_instance", approved_instance)
         original_target = adapter.workflow_target_digest
         monkeypatch.setattr(adapter, "workflow_target_digest", "0" * 64)
         await restarted.resume(owner, run_id)
-        paused = await _when(restarted, owner, run_id, lambda view: view["status"] == "PAUSED")
+        paused = await _when(restarted, owner, run_id, lambda view: view["reason"] == "WORKFLOW_DEFINITION_DRIFT")
         assert paused["reason"] == "WORKFLOW_DEFINITION_DRIFT" and not sent
         if worker := restarted._workers.get(run_id):
             await worker
@@ -506,6 +526,8 @@ async def test_ci_artifact_instance_purpose_and_published_approval_resume(clean_
     q, _, calls, adapter, build = await setup_ci(clean_database, tmp_path, definition=REVIEW)
     service, restarted = build(), build()
     app = service._application
+    # 此场景验证既有 CI 受控产物与团队审批。公司目标准入单独在 Runtime 场景验证。
+    monkeypatch.setattr(app, "is_company_runtime", lambda instance_id: instance_id == adapter._instance.instance_id)
     monkeypatch.setattr(server.app.state, "chat_service", app._chat_service, raising=False)
     config = mount(monkeypatch, clean_database, q.authorization, app, service._supervisor, service._admission_gate, service)
     owner = q.principal

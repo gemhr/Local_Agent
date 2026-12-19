@@ -708,6 +708,7 @@ class WorkspaceAgentRow(PersistenceBase):
     base_agent_id: Mapped[str] = mapped_column(String(64))
     base_agent_version: Mapped[str] = mapped_column(String(64))
     instructions: Mapped[str] = mapped_column(Text)
+    personal_runtime: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     revision: Mapped[int] = mapped_column(Integer)
 
 
@@ -793,6 +794,66 @@ class WorkspaceRuntimeBindingRow(PersistenceBase):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
     removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     environment: Mapped[dict | None] = mapped_column(JSONB)
+
+
+class PersonalRuntimeDeviceRow(PersistenceBase):
+    __tablename__ = "personal_runtime_devices"
+    __table_args__ = (
+        ForeignKeyConstraint(("space_id", "tenant_id"), ("spaces.id", "spaces.tenant_id")),
+        ForeignKeyConstraint(("owner_user_id", "tenant_id"), ("users.id", "users.tenant_id")),
+        CheckConstraint("harness IN ('OPENCODE', 'DSH')", name="ck_personal_runtime_device_harness"),
+        Index("ix_personal_runtime_devices_space", "space_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(43), primary_key=True)
+    space_id: Mapped[UUID] = mapped_column(Uuid)
+    tenant_id: Mapped[str] = mapped_column(String(64))
+    owner_user_id: Mapped[UUID] = mapped_column(Uuid)
+    name: Mapped[str] = mapped_column(String(120))
+    harness: Mapped[str] = mapped_column(String(8))
+    pair_digest: Mapped[str | None] = mapped_column(String(64), unique=True)
+    pair_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    credential_digest: Mapped[str | None] = mapped_column(String(64), unique=True)
+    credential_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    enabled: Mapped[bool] = mapped_column(Boolean)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    generation: Mapped[int] = mapped_column(BigInteger)
+    revision: Mapped[int] = mapped_column(BigInteger)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    execution_profile: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class PersonalRuntimeOperationRow(PersistenceBase):
+    __tablename__ = "personal_runtime_operations"
+    __table_args__ = (
+        Index("uq_personal_runtime_active_device", "device_id", unique=True,
+              postgresql_where=text("released_at IS NULL")),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(255), ForeignKey("external_runtime_runs.run_id"), unique=True)
+    device_id: Mapped[str] = mapped_column(String(43), ForeignKey("personal_runtime_devices.id"))
+    binding_revision: Mapped[int] = mapped_column(BigInteger)
+    request: Mapped[dict] = mapped_column(JSONB)
+    digest: Mapped[str] = mapped_column(String(64))
+    deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    granted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    result_digest: Mapped[str | None] = mapped_column(String(64))
+    result_text: Mapped[str | None] = mapped_column(Text)
+    released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancel_state: Mapped[str | None] = mapped_column(String(24))
+
+
+class PersonalRuntimeDeliveryRow(PersistenceBase):
+    __tablename__ = "personal_runtime_deliveries"
+    __table_args__ = (UniqueConstraint("operation_id", "generation", "kind"),)
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    operation_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey("personal_runtime_operations.id"))
+    generation: Mapped[int] = mapped_column(BigInteger)
+    kind: Mapped[str] = mapped_column(String(8))
+    acked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class WorkspaceAgentSubmissionRow(PersistenceBase):
@@ -1908,6 +1969,9 @@ class RuntimeAgentEvaluationReceiptRow(PersistenceBase):
 
 
 CANONICAL_TABLES = (
+    "personal_runtime_deliveries",
+    "personal_runtime_operations",
+    "personal_runtime_devices",
     "feature_impact_tasks",
     "feature_impact_reports",
     "feature_impact_plans",
