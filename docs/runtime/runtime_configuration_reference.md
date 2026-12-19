@@ -350,11 +350,13 @@ repo root、host device 或 Docker socket。Docker 不可用时 isolated executi
 fail closed，不回退到 in-process。现有 `ToolExecutionService` 继续拥有 retry、
 idempotency、effective deadline、cancellation 与 `ToolExecutionResult`。
 
+`LOCAL_AGENT_SANDBOX_MANAGER_CONFIG_FILE` 默认为空。指定受信部署 JSON 后，
+AgentCore 按 `mode="validation"` 装配验证 Manager，或以 `mode="checkpointed"` 和固定 `image` 显式装配正式 Manager。正式 Worker 也必须显式启动，并通过 mTLS/HMAC、PostgreSQL、预分配 Arena 和启动对账的联合准入。依赖不满足时关闭新执行准入，持久直写保持关闭。部署同时设置 `LOCAL_AGENT_SNAPSHOT_ENABLED=1` 后注册 Native Workspace 脚本工具，由任务入口显式启用。可信 Manager JSON 的 `tool_approval_required` 默认为 `true`，复用 Runtime 持久工具审批。只有估算计数能力的远程模型需遵循现有 `LOCAL_AGENT_ORDINARY_ESTIMATED_REQUEST_ADMISSION` 配置。配置、权限和快照版本合同见 [独立 Sandbox Worker](sandbox_worker.md)。
+
 当前不提供 hard disk quota、domain/IP network allowlist、DNS filter、generic
 mount expression 或任意 shell/code runner。Docker local/demo 的真实容器隔离不等于
-生产 API/worker 已获得 Docker socket；生产无安全 isolated backend 时必须 typed
-fail closed，未来 production 方向是 dedicated sandbox executor service。MCP 当前
-仍不 sandboxed，MCP lifecycle 未被 WP12 重构。
+生产 API 进程获得 Docker socket。独立 Sandbox Worker 支持内部 checkpointed 准入，以及正式 Native Workspace 脚本和受权 Artifact。启动、许可和结果合同见
+[独立 Sandbox Worker](sandbox_worker.md)。MCP 当前仍不 sandboxed。
 ## Stage6-WP2 Authentication
 
 服务端配置 `LOCAL_AGENT_JWT_PUBLIC_KEY`、`LOCAL_AGENT_JWT_ISSUER`、`LOCAL_AGENT_JWT_AUDIENCE`

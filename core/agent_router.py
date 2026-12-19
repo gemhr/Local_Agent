@@ -1715,6 +1715,12 @@ class AgentRouter:
             return self.tool_discovery.discover_tools(TOOL_NAME, agent_id, run_context)
         candidates = self.tool_discovery.discover_tools(user_query, agent_id, run_context)
         selected = {item.descriptor.name: item for item in candidates}
+        for registration in self.tool_registry.registrations():
+            if getattr(registration.adapter, "include_in_task_tool_candidates", False):
+                name = registration.descriptor.name
+                for item in self.tool_discovery.discover_tools(name, agent_id, run_context):
+                    if item.descriptor.name == name:
+                        selected[name] = item
         if getattr(run_context, "execution_policy", None) in {"durable-agent-loop.v1", "durable-agent-loop.v2"}:
             for registration in self.tool_registry.registrations():
                 if getattr(registration.adapter, "remote_http", False) is True:

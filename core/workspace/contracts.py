@@ -68,9 +68,15 @@ class AgentTask(WorkspaceInput):
     runtime_instance_id: Identifier | None = None
     input: Instruction
     timeout_seconds: Annotated[int, Field(strict=True, ge=1, le=120)] | None = None
+    sandbox: bool = Field(default=False, exclude_if=lambda value: not value)
+    sandbox_files: Annotated[dict[str, str], Field(max_length=4)] = Field(
+        default_factory=dict, exclude_if=lambda value: not value,
+    )
 
     @model_validator(mode="after")
     def validate_target(self):
+        if (self.sandbox and self.runtime_kind != "NATIVE") or (self.sandbox_files and not self.sandbox):
+            raise ValueError("Sandbox 文件仅支持启用 Sandbox 的 Native 任务")
         if self.config_id is not None:
             if self.agent_id is not None or self.agent_version is not None or self.expected_revision is None:
                 raise ValueError("保存的 Agent 要求精确修订号，不能同时选择注册 Agent")

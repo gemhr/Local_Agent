@@ -16,10 +16,11 @@ from core.runtime.memory_scope import MemoryAccessContext
 from core.workspace.configuration import WorkspaceConfiguration, _check_revision
 from core.workspace.runtime_bindings import WorkspaceRuntimeBindings
 from core.workspace.service import WorkspaceError, WorkspaceService
+from core.sandbox.worker.workspace_bundle import pack, WorkspaceInvalid
 
 
 class WorkspaceTasks:
-    def __init__(self, database, application, workflow, authorization, supervisor, admission_gate):
+    def __init__(self, database, application, workflow, authorization, supervisor, admission_gate, sandbox_manager=None):
         self.database = database
         self.application = application
         self.workflow = workflow
@@ -27,6 +28,7 @@ class WorkspaceTasks:
         self.supervisor = supervisor
         self.admission_gate = admission_gate
         self.runtime_bindings = WorkspaceRuntimeBindings(database, application)
+        self.sandbox_manager = sandbox_manager
 
     @staticmethod
     def _run_view(row):
@@ -99,6 +101,8 @@ class WorkspaceTasks:
                     return self._run_view(prior)
                 if not self.admission_gate.accepts_new_runs:
                     raise WorkspaceError("RUNTIME_SHUTTING_DOWN", 503, "Runtime is shutting down.")
+                if payload.sandbox and (evaluation is not None or not self.sandbox_manager or not self.sandbox_manager.formal):
+                    raise WorkspaceError("SANDBOX_UNAVAILABLE", 409, "当前任务不可启用 Sandbox")
                 try:
                     request, configuration = await self._resolve_agent(session, principal, space_id, payload)
                 except AgentApplicationError as exc:
@@ -133,6 +137,8 @@ class WorkspaceTasks:
             if not self.admission_gate.accepts_new_runs:
                 raise WorkspaceError("RUNTIME_SHUTTING_DOWN", 503, "Runtime is shutting down.")
             options = {}
+            if configuration.get("sandbox"):
+                options["sandbox_task"] = True
             if evaluation is not None:
                 options["ordinary_chat"] = True
             if "runtime_target_id" in configuration:
@@ -189,6 +195,24 @@ class WorkspaceTasks:
         else:
             agent = self.application.workspace_text_agent(payload.agent_id, payload.agent_version)
             text = payload.input
+        if payload.sandbox:
+            if not {"execute_python", "execute_shell"}.intersection(agent.allowed_tools):
+                raise AgentApplicationError("SANDBOX_AGENT_DENIED", "当前 Agent 未获准使用 Sandbox")
+            files = payload.sandbox_files
+            try:
+                if any("/" in name or len(value.encode("utf-8")) > 16384 or "\0" in value
+                       for name, value in files.items()):
+                    raise WorkspaceInvalid("SANDBOX_INPUT_SIZE_OR_PATH")
+                pack({f"inputs/{name}": value.encode("utf-8") for name, value in files.items()})
+            except (WorkspaceInvalid, UnicodeError):
+                raise AgentApplicationError("SANDBOX_INPUT_INVALID", "Sandbox 输入要求每个 UTF-8 文本文件不超过 16 KiB") from None
+            snapshot.update(sandbox=True, sandbox_files=files, sandbox_roles=sorted(principal.roles),
+                            sandbox_auth_expires_at=principal.expires_at.isoformat())
+            listing = ", ".join("inputs/" + name for name in sorted(files))
+            text += ("\n\n此任务可使用 execute_python 或 execute_shell。以工作目录为根读取 inputs 中的数据，"
+                     "将用户需要下载的 UTF-8 文件写入 artifacts/。根据工具返回确认执行与发布结果。")
+            if listing:
+                text += "\n输入文件：" + listing
         if binding is not None:
             snapshot.update(
                 runtime_target_id=target_id, runtime_revision=binding.target_revision,

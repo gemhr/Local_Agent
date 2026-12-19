@@ -515,6 +515,7 @@ def _build_tool_governance(
     tool_grants=None,
     business_tool_definitions: tuple = (),
     mcp_policies: tuple = (),
+    sandbox_approval_required: bool = True,
 ) -> ToolGovernanceService:
     """构造/校验/冻结 ToolPolicyCatalog 并创建唯一 ToolGovernanceService。
 
@@ -531,6 +532,7 @@ def _build_tool_governance(
         catalog,
         tool_grants=tool_grants,
         business_tool_definitions=business_tool_definitions,
+        sandbox_approval_required=sandbox_approval_required,
     )
     for policy in mcp_policies:
         catalog.register(dataclasses.replace(policy, allowed_agent_ids=frozenset(
@@ -1283,6 +1285,24 @@ async def lifespan(app: FastAPI):
         ),
         component="tool_registry",
     )
+    sandbox_manager = None
+    if settings.sandbox_manager_configuration_path:
+        from core.sandbox.configuration import Configuration as SandboxConfiguration
+        try:
+            config_path = FilePath(settings.sandbox_manager_configuration_path)
+            config = SandboxConfiguration.model_validate_json(config_path.read_bytes())
+            sandbox_manager = config.compose(persistence_database)
+            initialization_stack.track("sandbox_manager", sandbox_manager)
+        except (OSError, ValueError):
+            logger.warning("Sandbox Manager configuration rejected")
+    app.state.sandbox_manager = sandbox_manager
+    sandbox_tools_enabled = bool(sandbox_manager and sandbox_manager.formal and settings.snapshot_store_enabled)
+    if sandbox_tools_enabled:
+        from core.sandbox.native import CheckpointedExecutionBackend, registrations
+        from core.runtime.sandbox_execution import ToolExecutionBackendResolver
+        tool_registrations = registrations(sandbox_manager)
+        for registration in tool_registrations:
+            tool_registry.register(registration)
     from core.incidents.service import IncidentService
     from core.agent_platform.ci_diagnosis_tools import register_tools
     incident_service = IncidentService(persistence_database)
@@ -1356,6 +1376,7 @@ async def lifespan(app: FastAPI):
             tool_grants=compiled_agent_catalog.tool_grants,
             business_tool_definitions=business_registration_bundle.tools,
             mcp_policies=mcp_policies,
+            sandbox_approval_required=sandbox_manager.tool_approval_required if sandbox_manager else True,
         ),
         component="tool_governance",
     )
@@ -1403,6 +1424,10 @@ async def lifespan(app: FastAPI):
         ),
     )
     router.skill_catalog = skill_catalog
+    if sandbox_tools_enabled:
+        router.tool_execution_service.attempt_executor.backend_resolver = ToolExecutionBackendResolver(
+            checkpointed_backend=CheckpointedExecutionBackend(sandbox_manager),
+        )
     router.tool_execution_service.attach_durable_invocation_service(
         durable_tool_invocation
     )
@@ -1556,6 +1581,7 @@ async def lifespan(app: FastAPI):
                 *((f"opencode_adapter_{index}", adapter) for index, adapter in enumerate(opencode_adapters.values())),
                 *((("dsh_adapter", dsh_adapter),) if dsh_adapter is not None else ()),
                 ("redis_service", redis_service),
+                *((("sandbox_manager", sandbox_manager),) if sandbox_manager else ()),
                 ("persistence_database", persistence_database),
             ),
         ),
@@ -1773,6 +1799,7 @@ async def lifespan(app: FastAPI):
     app.state.workspace_tasks = WorkspaceTasks(
         persistence_database, agent_application_service, workflow_service, app.state.authorization_service,
         app.state.run_execution_supervisor, runtime_services.admission_gate,
+        sandbox_manager if sandbox_tools_enabled else None,
     )
     app.state.client_event_feed = runtime_services.client_event_feed
     from core.incidents.baseband_quality import load_configuration as load_baseband_quality
@@ -1798,6 +1825,8 @@ async def lifespan(app: FastAPI):
     app.state.workspace_evaluation_settings = settings
     app.state.evaluation_config_invalid = False
     try:
+        if sandbox_manager:
+            sandbox_manager.start()
         try:
             app.state.evaluation_client = EvaluationClient.from_settings(settings)
         except (OSError, ValueError):

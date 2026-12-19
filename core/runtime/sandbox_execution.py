@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from typing import Awaitable, Callable, Protocol
@@ -74,9 +75,11 @@ class ToolExecutionBackendResolver:
         *,
         trusted_backend: ToolExecutionBackend | None = None,
         isolated_backend: ToolExecutionBackend | None = None,
+        checkpointed_backend: ToolExecutionBackend | None = None,
     ) -> None:
         self.trusted_backend = trusted_backend or TrustedInProcessExecutionBackend()
         self.isolated_backend = isolated_backend or DockerIsolatedExecutionBackend()
+        self.checkpointed_backend = checkpointed_backend
 
     def resolve(self, spec: ToolExecutionSpec) -> ToolExecutionBackend:
         policy = spec.sandbox_policy
@@ -90,6 +93,13 @@ class ToolExecutionBackendResolver:
         if policy.mode is SandboxExecutionMode.TRUSTED_IN_PROCESS:
             return self.trusted_backend
         if policy.mode is SandboxExecutionMode.ISOLATED:
+            if policy.policy_id == "workspace-checkpointed":
+                if self.checkpointed_backend is None:
+                    raise ToolAdapterInvocationError(
+                        category=ToolErrorCategory.TRANSIENT, safe_error_code="SANDBOX_BACKEND_UNAVAILABLE",
+                        safe_message="Sandbox 当前不可用。",
+                    )
+                return self.checkpointed_backend
             return self.isolated_backend
         raise ToolAdapterInvocationError(
             category=ToolErrorCategory.VALIDATION,
@@ -128,7 +138,9 @@ class DockerIsolatedExecutionBackend:
         worker_source: str | os.PathLike[str] | None = None,
         temp_root: str | os.PathLike[str] | None = None,
     ) -> None:
-        self._docker_executable = docker_executable
+        endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine" if os.name == "nt" else "unix:///var/run/docker.sock"
+        self._docker_command = [docker_executable, "--host", endpoint]
+        self._docker_env = {key: value for key, value in os.environ.items() if not key.upper().startswith("DOCKER_")}
         source = Path(worker_source) if worker_source else Path(__file__).parents[2] / "tools" / "sandbox_worker.py"
         self._worker_source = source.resolve()
         if not self._worker_source.is_file():
@@ -177,8 +189,18 @@ class DockerIsolatedExecutionBackend:
         paths: _ContainerPaths | None = None
         container_name = _container_name(invocation)
         process: asyncio.subprocess.Process | None = None
+        daemon = None
+        termination_verified = False
         try:
             payload = adapter.sandbox_payload(invocation)
+            daemon = await self._daemon_identity()
+            if daemon is None:
+                raise ToolAdapterInvocationError(
+                    category=ToolErrorCategory.INTERNAL,
+                    safe_error_code="SANDBOX_BACKEND_UNAVAILABLE",
+                    safe_message="Isolated sandbox backend 不可用。",
+                    phase=ToolExecutionPhase.INVOCATION,
+                )
             paths = self._prepare_paths(policy, container_name)
             command = self._build_command(policy, container_name, paths, payload)
             process = await self._start(command)
@@ -195,7 +217,7 @@ class DockerIsolatedExecutionBackend:
                 stderr_task,
                 execution_context,
             )
-            termination_verified = await self._verify_container_absent(container_name)
+            termination_verified = await self._terminate_if_running(process, container_name, daemon)
             _record_worker_termination(execution_context, termination_verified)
             if not termination_verified:
                 raise ToolAdapterInvocationError(
@@ -211,28 +233,28 @@ class DockerIsolatedExecutionBackend:
                     safe_error_code="SANDBOX_START_FAILED",
                     safe_message="Sandbox worker 启动或执行失败。",
                     phase=ToolExecutionPhase.INVOCATION,
-                    side_effect_state=ToolSideEffectState.NOT_STARTED,
+                    side_effect_state=ToolSideEffectState.UNKNOWN,
                     side_effect_state_authoritative=True,
                 )
             return _decode_worker_response(stdout, stderr)
         except RunCancelledError:
-            if process is not None and process.returncode is None:
-                verified = await self._terminate_process(process, container_name)
-                _record_worker_termination(execution_context, verified)
+            if process is not None:
+                termination_verified = await self._terminate_if_running(process, container_name, daemon)
+                _record_worker_termination(execution_context, termination_verified)
             raise
         except _SandboxCaptureLimit:
-            verified = await self._terminate_if_running(process, container_name)
-            _record_worker_termination(execution_context, verified)
+            termination_verified = await self._terminate_if_running(process, container_name, daemon)
+            _record_worker_termination(execution_context, termination_verified)
             raise ToolAdapterInvocationError(
                 category=ToolErrorCategory.OUTPUT_TOO_LARGE,
                 safe_error_code="SANDBOX_OUTPUT_LIMIT",
                 safe_message="Sandbox worker 输出超过限制。",
                 phase=ToolExecutionPhase.OUTPUT,
-                worker_terminated=verified,
+                worker_terminated=termination_verified,
             ) from None
         except asyncio.TimeoutError:
-            verified = await self._terminate_if_running(process, container_name)
-            _record_worker_termination(execution_context, verified)
+            termination_verified = await self._terminate_if_running(process, container_name, daemon)
+            _record_worker_termination(execution_context, termination_verified)
             raise ToolAdapterInvocationError(
                 category=ToolErrorCategory.TIMEOUT,
                 safe_error_code="SANDBOX_TIMEOUT",
@@ -240,7 +262,7 @@ class DockerIsolatedExecutionBackend:
                 phase=ToolExecutionPhase.INVOCATION,
                 side_effect_state=ToolSideEffectState.UNKNOWN,
                 side_effect_state_authoritative=True,
-                worker_terminated=verified,
+                worker_terminated=termination_verified,
             ) from None
         except FileNotFoundError:
             raise ToolAdapterInvocationError(
@@ -252,20 +274,20 @@ class DockerIsolatedExecutionBackend:
         except ToolAdapterInvocationError:
             raise
         except Exception:
-            verified = await self._terminate_if_running(process, container_name)
-            _record_worker_termination(execution_context, verified)
+            termination_verified = await self._terminate_if_running(process, container_name, daemon)
+            _record_worker_termination(execution_context, termination_verified)
             raise ToolAdapterInvocationError(
                 category=ToolErrorCategory.INTERNAL,
                 safe_error_code="SANDBOX_PROTOCOL_INVALID",
                 safe_message="Sandbox worker 协议无效。",
                 phase=ToolExecutionPhase.OUTPUT,
-                worker_terminated=verified,
+                worker_terminated=termination_verified,
             ) from None
         finally:
             if process is not None and process.returncode is None:
-                verified = await self._terminate_process(process, container_name)
-                _record_worker_termination(execution_context, verified)
-            if paths is not None:
+                termination_verified = await self._terminate_process(process, container_name, daemon)
+                _record_worker_termination(execution_context, termination_verified)
+            if paths is not None and (process is None or termination_verified):
                 self._cleanup_paths(paths)
 
     def _prepare_paths(self, policy: SandboxExecutionPolicy, container_name: str) -> _ContainerPaths:
@@ -300,12 +322,14 @@ class DockerIsolatedExecutionBackend:
         payload: dict[str, object],
     ) -> list[str]:
         command = [
-            self._docker_executable,
+            *self._docker_command,
             "run",
             "-i",
             "--rm",
             "--name",
             container_name,
+            "--label",
+            f"org.localagent.sandbox.demo={container_name}",
             "--init",
             "--read-only",
             "--user",
@@ -341,6 +365,7 @@ class DockerIsolatedExecutionBackend:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=self._docker_env,
         )
 
     @staticmethod
@@ -417,24 +442,35 @@ class DockerIsolatedExecutionBackend:
         self,
         process: asyncio.subprocess.Process,
         container_name: str,
+        daemon: str | None,
     ) -> bool:
         try:
-            rm = await asyncio.create_subprocess_exec(
-                self._docker_executable,
-                "rm",
-                "-f",
-                container_name,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(rm.wait(), timeout=2.0)
+            identity = await self._daemon_identity()
+            removed = None
+            if daemon is not None and identity == daemon:
+                observed = await self._docker_query(
+                    "inspect", "--type", "container", "--format",
+                    '{{.Id}} {{index .Config.Labels "org.localagent.sandbox.demo"}}',
+                    container_name,
+                )
+                if observed:
+                    cid, sep, label = observed.partition(b" ")
+                    if (sep and re.fullmatch(rb"[a-f0-9]{64}", cid) and label == container_name.encode("ascii")
+                            and await self._daemon_identity() == daemon):
+                        removed = await self._docker_query("rm", "-f", cid.decode("ascii"))
             if process.returncode is None:
                 try:
                     await asyncio.wait_for(process.wait(), timeout=2.0)
                 except asyncio.TimeoutError:
                     process.kill()
                     await asyncio.wait_for(process.wait(), timeout=1.0)
-            return await self._verify_container_absent(container_name)
+            if daemon is None or identity != daemon:
+                self._last_cleanup_status = "DAEMON_UNAVAILABLE" if identity is None else "DAEMON_MISMATCH"
+                return False
+            if removed is None and process.returncode != 0:
+                self._last_cleanup_status = "OBSERVATION_UNCONFIRMED"
+                return False
+            return await self._verify_container_absent(container_name, daemon)
         except Exception:
             self._last_cleanup_status = "FAILED"
             return False
@@ -443,29 +479,54 @@ class DockerIsolatedExecutionBackend:
         self,
         process: asyncio.subprocess.Process | None,
         container_name: str,
+        daemon: str | None,
     ) -> bool:
         if process is None:
             return True
-        if process.returncode is None:
-            return await self._terminate_process(process, container_name)
-        return await self._verify_container_absent(container_name)
+        if process.returncode != 0:
+            return await self._terminate_process(process, container_name, daemon)
+        return await self._verify_container_absent(container_name, daemon)
 
-    async def _verify_container_absent(self, container_name: str) -> bool:
+    async def _docker_query(self, *args: str) -> bytes | None:
         try:
-            inspect_process = await asyncio.create_subprocess_exec(
-                self._docker_executable,
-                "inspect",
-                container_name,
-                stdout=asyncio.subprocess.DEVNULL,
+            cli = await asyncio.create_subprocess_exec(
+                *self._docker_command, *args,
+                stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                env=self._docker_env,
             )
-            inspect_code = await asyncio.wait_for(inspect_process.wait(), timeout=2.0)
-            verified = inspect_code != 0
-            self._last_cleanup_status = "VERIFIED" if verified else "FAILED"
-            return verified
-        except Exception:
-            self._last_cleanup_status = "FAILED"
+            try:
+                async with asyncio.timeout(2):
+                    result = await _read_bounded(cli.stdout, 4096)
+                    return result.strip() if await cli.wait() == 0 else None
+            finally:
+                if cli.returncode is None:
+                    try:
+                        cli.kill()
+                    except ProcessLookupError:
+                        pass
+                    await cli.wait()
+        except (OSError, TimeoutError, _SandboxCaptureLimit):
+            return None
+
+    async def _daemon_identity(self) -> str | None:
+        value = await self._docker_query("info", "--format", "{{.ID}}")
+        return value.decode("ascii") if value and re.fullmatch(rb"[A-Za-z0-9:_-]{1,128}", value) else None
+
+    async def _verify_container_absent(self, container_name: str, daemon: str | None) -> bool:
+        observed = await self._daemon_identity()
+        if daemon is None or observed != daemon:
+            self._last_cleanup_status = "DAEMON_UNAVAILABLE" if observed is None else "DAEMON_MISMATCH"
             return False
+        listed = await self._docker_query(
+            "container", "ls", "--all", "--filter", f"name=^/{re.escape(container_name)}$", "--format", "{{.Names}}",
+        )
+        observed = await self._daemon_identity()
+        if observed != daemon:
+            self._last_cleanup_status = "DAEMON_UNAVAILABLE" if observed is None else "DAEMON_MISMATCH"
+        else:
+            self._last_cleanup_status = {b"": "VERIFIED", None: "OBSERVATION_UNCONFIRMED"}.get(listed, "CONTAINER_PRESENT")
+        return self._last_cleanup_status == "VERIFIED"
 
     def _cleanup_paths(self, paths: _ContainerPaths) -> None:
         try:

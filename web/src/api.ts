@@ -85,7 +85,7 @@ export class WorkspaceApi {
     this.#token = token
   }
 
-  private async request<T>(path: string, init: RequestInit = {}, prefix = '/api/v1'): Promise<T> {
+  private async response(path: string, init: RequestInit = {}, prefix = '/api/v1'): Promise<Response> {
     const timeout = AbortSignal.timeout(12_000)
     const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout
     const headers = new Headers({ Authorization: `Bearer ${this.#token}` })
@@ -106,7 +106,19 @@ export class WorkspaceApi {
       const message = typeof code === 'string' && Object.hasOwn(messages, code) ? messages[code] : statusMessage(response.status)
       throw new ApiError(response.status, message, typeof code === 'string' ? code : undefined)
     }
+    return response
+  }
+
+  private async request<T>(path: string, init: RequestInit = {}, prefix = '/api/v1'): Promise<T> {
+    const response = await this.response(path, init, prefix)
     return response.status === 204 ? undefined as T : response.json()
+  }
+
+  async downloadSandboxArtifact(task: string, snapshot: string, path: string) {
+    const response = await this.response(
+      `/workspace/tasks/AGENT/${encodeURIComponent(task)}/sandbox-artifacts/${encodeURIComponent(snapshot)}?path=${encodeURIComponent(path)}`,
+    )
+    return response.blob()
   }
 
   principal(signal: AbortSignal) {

@@ -61,6 +61,67 @@ def _invocation(operation: str, **kwargs: object):
 
 
 @pytest.mark.asyncio
+async def test_cleanup_requires_original_daemon_and_successful_empty_listing(tmp_path, monkeypatch):
+    backend = _docker_backend(tmp_path)
+    for answers, expected in (
+        ([None], "DAEMON_UNAVAILABLE"),
+        ([b"other"], "DAEMON_MISMATCH"),
+        ([b"original", None, b"original"], "OBSERVATION_UNCONFIRMED"),
+        ([b"original", b"", b"other"], "DAEMON_MISMATCH"),
+        ([b"original", b"", b"original"], "VERIFIED"),
+    ):
+        replies = iter(answers)
+
+        async def query(*args):
+            return next(replies)
+
+        monkeypatch.setattr(backend, "_docker_query", query)
+        assert await backend._verify_container_absent("localagent-sbx-test", "original") == (expected == "VERIFIED")
+        assert backend.last_cleanup_status == expected
+
+
+@pytest.mark.asyncio
+async def test_cli_failure_without_confirmed_removal_does_not_release(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    backend = _docker_backend(tmp_path)
+    queries = []
+
+    async def query(*args):
+        queries.append(args)
+        return b"original" if args[0] == "info" else b"a" * 64 + b" different-owner"
+
+    monkeypatch.setattr(backend, "_docker_query", query)
+    process = SimpleNamespace(returncode=125)
+    assert not await backend._terminate_if_running(process, "localagent-sbx-test", "original")
+    assert backend.last_cleanup_status == "OBSERVATION_UNCONFIRMED"
+    assert [args[0] for args in queries] == ["info", "inspect"]
+
+
+@pytest.mark.asyncio
+async def test_uncertain_cleanup_retains_staged_paths_and_worker_fact(tmp_path, monkeypatch):
+    backend = _docker_backend(tmp_path)
+    original = backend._docker_query
+
+    async def query(*args):
+        if args[:2] == ("container", "ls"):
+            return None
+        return await original(*args)
+
+    monkeypatch.setattr(backend, "_docker_query", query)
+    adapter = SandboxExecutionDemoToolAdapter()
+    result = await _service(backend).execute(
+        invocation=_invocation("READ_INPUT", input_path="allowed.txt"),
+        adapter=adapter,
+        run_context=_context(),
+        step_id="unconfirmed",
+    )
+    assert result.safe_error_code == "SANDBOX_CLEANUP_FAILED"
+    assert result.worker_terminated is False
+    assert list(tmp_path.glob("localagent-sbx-*"))
+
+
+@pytest.mark.asyncio
 async def test_allowed_input_and_dedicated_output_are_contained(tmp_path: Path):
     adapter = SandboxExecutionDemoToolAdapter()
     backend = _docker_backend(tmp_path)

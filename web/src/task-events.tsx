@@ -1,5 +1,6 @@
-import { useEffect, useEffectEvent, useState } from 'react'
-import { ApiError, type WorkspaceApi } from './api'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { ApiError, errorText, type WorkspaceApi } from './api'
+import { Banner } from './spaces'
 import { SseParser } from './sse'
 
 type Entry = { cursor: number; event_type: string; payload: Record<string, unknown>; created_at?: string }
@@ -114,13 +115,54 @@ export function useRunFeed({ api, runId, active, onRevoked, onTerminal }: {
   return { entries, connection, truncated, reconnect: () => setAttempt(value => value + 1) }
 }
 
-export function RunEvents(props: Parameters<typeof useRunFeed>[0]) {
+export function RunApprovalControls({ api, runId, entries }: { api: WorkspaceApi; runId: string; entries: Entry[] }) {
+  const [decided, setDecided] = useState<Record<string, string>>({})
+  const [pending, setPending] = useState('')
+  const [error, setError] = useState('')
+  const scope = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    scope.current = controller
+    return () => controller.abort()
+  }, [runId])
+  async function decide(id: string, digest: string, action: 'approve' | 'reject') {
+    const signal = scope.current?.signal
+    if (!signal || pending) return
+    setPending(id)
+    setError('')
+    try {
+      const result = await api.toolApproval(runId, id, action, digest, signal)
+      if (!signal.aborted) setDecided(previous => ({ ...previous, [id]: result.effective_status }))
+    } catch (failure) { if (!signal.aborted) setError(errorText(failure)) }
+    finally { if (!signal.aborted) setPending('') }
+  }
+  const requests = new Map(entries.filter(entry => entry.event_type === 'approval.required')
+    .map(entry => [entry.payload.approval_id, entry]))
+  return <>
+    {error && <Banner tone="error">{error}</Banner>}
+    {[...requests.values()].map(entry => {
+      const id = entry.payload.approval_id
+      const digest = entry.payload.invocation_binding_digest
+      if (typeof id !== 'string' || typeof digest !== 'string') return null
+      const status = entries.find(event => event.event_type === 'approval.decided' && event.payload.approval_id === id)?.payload.status ?? decided[id]
+      return <div key={entry.cursor}><strong>工具审批 · {String(entry.payload.tool_name)} · {String(entry.payload.risk_level)}</strong>
+        {status ? <p>{String(status)}</p> : <div>
+          <button type="button" disabled={!!pending} onClick={() => void decide(id, digest, 'approve')}>批准工具</button>
+          <button type="button" disabled={!!pending} onClick={() => void decide(id, digest, 'reject')}>拒绝工具</button>
+        </div>}
+      </div>
+    })}
+  </>
+}
+
+export function RunEvents(props: Parameters<typeof useRunFeed>[0] & { approvals?: boolean }) {
   const { entries, connection, truncated, reconnect } = useRunFeed(props)
 
   return <section className="panel event-panel">
     <header className="panel-heading"><h2>执行事件</h2><span className="muted" role="status">{connection}</span></header>
     {connection === '暂时无法连接事件流' && <button type="button" className="button secondary" onClick={reconnect}>重新连接</button>}
     {truncated && <p className="muted">事件较多，页面仅展示本次读取的最近片段。</p>}
+    {props.approvals && <RunApprovalControls api={props.api} runId={props.runId} entries={entries} />}
     {entries.length === 0 && <p className="muted">暂无可读取事件。</p>}
     <ol className="event-list">{entries.map(entry => {
       const message = ['text', 'safe_message', 'error_code', 'reason', 'phase'].map(key => entry.payload[key]).find(value => typeof value === 'string')

@@ -470,6 +470,7 @@ def make_router_for_tool_path(
     governance_service = ToolGovernanceService(catalog, agent_registry)
     router = AgentRouter.__new__(AgentRouter)
     router.tool_registry = registry
+    router.agent_registry = agent_registry
     router.tool_governance_service = governance_service
     router.tool_execution_service = service or ToolExecutionService()
     def build_messages(**kwargs):
@@ -536,6 +537,7 @@ def test_native_tool_result_wrapper_preserves_function_call_protocol():
     )
     context, _ = create_run_context(entry_agent_id="core_router", timeout_seconds=2)
     context.attach_budget_ledger(BudgetLedger(RunBudget(max_tool_calls=1)))
+    context.attach_tool_resolution_snapshot(create_tool_snapshot(context.run_id, router.tool_registry.registrations()))
     invocation = adapter.build_invocation("")
     assistant_message = {
         "role": "assistant",
@@ -584,6 +586,7 @@ def test_native_structured_tool_result_is_not_character_truncated():
     )
     context, _ = create_run_context(entry_agent_id="core_router", timeout_seconds=2)
     context.attach_budget_ledger(BudgetLedger(RunBudget(max_tool_calls=1)))
+    context.attach_tool_resolution_snapshot(create_tool_snapshot(context.run_id, router.tool_registry.registrations()))
     invocation = adapter.build_invocation("")
     assistant_message = {
         "role": "assistant",
@@ -947,7 +950,8 @@ def test_router_tools_is_read_only_compatibility_view():
     router = AgentRouter.__new__(AgentRouter)
     router.tool_registry = registry
     view = router.tools
-    assert set(view) == {
+    assert set(view) == registry.registered_names
+    assert {
         "sandbox_execution_demo",
         "workspace_read_file",
         "workspace_write_file",
@@ -955,7 +959,7 @@ def test_router_tools_is_read_only_compatibility_view():
         "analyze_excel",
         "get_system_status",
         "complex_workflow_simulator",
-    }
+    } <= set(view)
     assert view["list_files"]["description"].startswith(
         "List files in a local directory"
     )
@@ -1033,6 +1037,22 @@ def _planner_router(responses):
     registry.freeze()
     router = AgentRouter.__new__(AgentRouter)
     router.tool_registry = registry
+    from core.agent_platform.registry import AgentRegistrationBundle, compile_agent_catalog
+    from core.runtime.tool_governance import builtin_tool_permission_seed
+
+    router.agent_registry = compile_agent_catalog(
+        AgentRegistrationBundle(registrations=()),
+        builtin_registrations=tuple(DEFAULT_AGENT_REGISTRY.resolve(name) for name in DEFAULT_AGENT_REGISTRY.agent_ids),
+        actual_tool_names=registry.registered_names,
+        actual_tool_registrations={item.descriptor.name: item for item in registry.registrations()},
+        platform_tool_permission_seed=builtin_tool_permission_seed(
+            registry.registered_names, frozenset(DEFAULT_AGENT_REGISTRY.agent_ids),
+        ),
+    ).agent_registry
+    catalog = ToolPolicyCatalog(tool_registry=registry, agent_registry=router.agent_registry)
+    register_default_tool_policies(catalog)
+    catalog.freeze()
+    router.tool_governance_service = ToolGovernanceService(catalog, router.agent_registry)
     router.agents_config = DEFAULT_AGENT_REGISTRY.display_config()
     router.tool_plan_max_tokens = 120
     iterator = iter(responses)
@@ -1090,13 +1110,13 @@ def test_natural_language_selects_simulator_without_wire_contract():
 
     catalog = ToolPolicyCatalog(
         tool_registry=router.tool_registry,
-        agent_registry=DEFAULT_AGENT_REGISTRY,
+        agent_registry=router.agent_registry,
     )
     register_default_tool_policies(catalog)
     catalog.freeze()
     registration = router.tool_registry.require(selected[0])
     decision = ToolGovernanceService(
-        catalog, DEFAULT_AGENT_REGISTRY
+        catalog, router.agent_registry
     ).evaluate_invocation(
         ToolGovernanceContext(
             principal_agent_id="core_router", run_id="run-1", step_id="step-1"
@@ -1147,7 +1167,7 @@ def test_tool_name_mention_without_invocation_can_return_no_tool():
 
 def test_natural_language_selects_existing_status_tool():
     router = _planner_router(["CALL: get_system_status()"])
-    request = "请告诉我这台电脑当前的基本状态。"
+    request = "What is the basic local system status?"
     assert "get_system_status" not in request
     assert router._plan_tool_call(
         [{"role": "system", "content": "ignored"}, {"role": "user", "content": request}],
@@ -1197,11 +1217,7 @@ def test_bounded_validation_repair_stops_after_one_failed_retry():
 
 
 def test_explicit_registered_tool_call_with_json_bypasses_model_planner():
-    registry = ToolRegistry()
-    register_all_tools(registry)
-    registry.freeze()
-    router = AgentRouter.__new__(AgentRouter)
-    router.tool_registry = registry
+    router = _planner_router([])
     request = (
         "请明确调用 complex_workflow_simulator，执行以下非幂等模拟操作："
         + complex_payload(execution_mode="NON_IDEMPOTENT_SIMULATION")

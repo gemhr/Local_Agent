@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { ApiError, errorText, type Space, type WorkspaceApi } from './api'
 import { Banner } from './spaces'
-import { RunEvents, useRunFeed } from './task-events'
+import { RunApprovalControls, RunEvents, useRunFeed } from './task-events'
 
 type SessionItem = { id: string; title: string }
 type Attachment = { id: string; name: string; digest: string }
@@ -23,43 +23,12 @@ function LiveTurn({ api, runId, onSettled, onRevoked }: {
   api: WorkspaceApi; runId: string; onSettled: () => void; onRevoked: () => void
 }) {
   const feed = useRunFeed({ api, runId, active: true, onTerminal: onSettled, onRevoked })
-  const [decided, setDecided] = useState<Record<string, string>>({})
-  const [pending, setPending] = useState('')
-  const [error, setError] = useState('')
-  const approvalScope = useRef<AbortController | null>(null)
-  useEffect(() => {
-    const controller = new AbortController()
-    approvalScope.current = controller
-    return () => controller.abort()
-  }, [runId])
-  async function decide(id: string, digest: string, action: 'approve' | 'reject') {
-    const signal = approvalScope.current?.signal
-    if (!signal || pending) return
-    setPending(id); setError('')
-    try {
-      const result = await api.toolApproval(runId, id, action, digest, signal)
-      if (!signal.aborted) setDecided(previous => ({ ...previous, [id]: result.effective_status }))
-    } catch (failure) { if (!signal.aborted) setError(errorText(failure)) }
-    finally { if (!signal.aborted) setPending('') }
-  }
   const answer = feed.entries.filter(entry => entry.event_type === 'output.delta')
     .map(entry => entry.payload.text).filter(value => typeof value === 'string').join('')
   return <div aria-live="polite">
     <p className="muted">{feed.connection}</p>
     {answer && <pre className="instructions">{answer}</pre>}
-    {error && <Banner tone="error">{error}</Banner>}
-    {feed.entries.filter(entry => entry.event_type === 'approval.required').map(entry => {
-      const id = entry.payload.approval_id
-      const digest = entry.payload.invocation_binding_digest
-      if (typeof id !== 'string' || typeof digest !== 'string') return null
-      const status = feed.entries.find(event => event.event_type === 'approval.decided' && event.payload.approval_id === id)?.payload.status ?? decided[id]
-      return <div key={entry.cursor}><strong>工具审批 · {String(entry.payload.tool_name)} · {String(entry.payload.risk_level)}</strong>
-        {status ? <p>{String(status)}</p> : <div>
-          <button type="button" disabled={!!pending} onClick={() => void decide(id, digest, 'approve')}>批准工具</button>
-          <button type="button" disabled={!!pending} onClick={() => void decide(id, digest, 'reject')}>拒绝工具</button>
-        </div>}
-      </div>
-    })}
+    <RunApprovalControls api={api} runId={runId} entries={feed.entries} />
     <ul>{feed.entries.filter(entry => entry.event_type !== 'output.delta' && entry.event_type !== 'run.started')
       .map(entry => <li key={entry.cursor}>{entry.event_type === 'retrieval.completed'
         ? `检索完成 · 引用数 ${entry.payload.citation_count}` : String(entry.payload.phase ?? entry.payload.tool_name ??

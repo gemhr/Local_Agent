@@ -283,6 +283,7 @@ class AgentApplicationService:
         before_dispatch=None,
         workspace_volume_generation: str | None = None,
         ordinary_chat: bool = False,
+        sandbox_task: bool = False,
         chat_model_profile: str | None = None,
         chat_use_knowledge: bool = False,
     ) -> AsyncIterator[ExecutionEvent]:
@@ -301,6 +302,7 @@ class AgentApplicationService:
             require_new_run=require_new_run,
             before_dispatch=before_dispatch, workspace_volume_generation=workspace_volume_generation,
             ordinary_chat=ordinary_chat,
+            sandbox_task=sandbox_task,
             chat_model_profile=chat_model_profile,
             chat_use_knowledge=chat_use_knowledge,
         )

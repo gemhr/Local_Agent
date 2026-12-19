@@ -6,7 +6,7 @@ import { Banner } from './spaces'
 import { taskHref } from './observation-pages'
 
 type PageProps = { api: WorkspaceApi; space: Space }
-type AgentBase = { id: string; version: string; name: string; runtime_kinds: string[] }
+type AgentBase = { id: string; version: string; name: string; runtime_kinds: string[]; sandbox_available?: boolean }
 type Agent = {
   id: string; name: string; description: string; revision: number
   base_agent_id: string; base_agent_version: string; instructions: string
@@ -456,6 +456,10 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
   const [runtime, setRuntime] = useState('NATIVE')
   const [instanceId, setInstanceId] = useState('')
   const [input, setInput] = useState('')
+  const [sandbox, setSandbox] = useState(false)
+  const [sandboxFiles, setSandboxFiles] = useState<Record<string, string>>({})
+  const [fileError, setFileError] = useState<string>()
+  const [readingFiles, setReadingFiles] = useState(false)
   const [incident, setIncident] = useState('')
   const [execution, setExecution] = useState('')
   const [receipt, setReceipt] = useState<TaskReceipt>()
@@ -475,7 +479,7 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!canSubmit || busy || receipt) return
+    if (!canSubmit || busy || receipt || (sandbox && runtime === 'NATIVE' && (readingFiles || fileError))) return
     const payload = mode === 'WORKFLOW' && release && workflow ? {
       kind: mode, workflow_id: workflow.id, version: release.version,
       ...(release.requires_ci_input && { incident_id: incident.trim(), execution_id: execution.trim() }),
@@ -484,10 +488,31 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
       ...(config ? { config_id: config.id, expected_revision: config.revision } : { agent_id: base.id, agent_version: base.version }),
       ...(runtime !== 'NATIVE' && { runtime_instance_id: instanceId }),
       ...(timeout && { timeout_seconds: Number(timeout) }),
+      ...(runtime === 'NATIVE' && sandbox && base.sandbox_available && { sandbox: true, sandbox_files: sandboxFiles }),
     }
     const serialized = JSON.stringify(payload)
     if (key.current?.payload !== serialized) key.current = { payload: serialized, requestId: crypto.randomUUID() }
     void save<TaskReceipt>('tasks', 'POST', { ...payload, request_id: key.current.requestId }, setReceipt)
+  }
+
+  async function loadSandboxFiles(files: FileList | null) {
+    const selection = Array.from(files ?? [])
+    setReadingFiles(true)
+    setFileError(undefined)
+    setSandboxFiles({})
+    try {
+      if (selection.length > 4 || new Set(selection.map(file => file.name.toLowerCase())).size !== selection.length ||
+        selection.some(file => file.size > 16_384 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(file.name))) {
+        throw new Error('invalid files')
+      }
+      const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+      setSandboxFiles(Object.fromEntries(await Promise.all(selection.map(async file =>
+        [file.name, decoder.decode(await file.arrayBuffer())] as const))))
+    } catch {
+      setFileError('请选择最多 4 个文件名不重复的 UTF-8 文件，每个不超过 16 KiB。')
+    } finally {
+      setReadingFiles(false)
+    }
   }
 
   return <section className="panel task-panel">
@@ -521,6 +546,16 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
             <option value="">请选择实例</option>
             {textInstances.map(item => <option key={item.id} value={item.id}>{item.name} · {item.deployment}</option>)}
           </select></div>}
+          {runtime === 'NATIVE' && base?.sandbox_available && <div>
+            <label><input type="checkbox" checked={sandbox} onChange={event => setSandbox(event.target.checked)} /> 使用 Sandbox</label>
+            {sandbox && <>
+              <label htmlFor="sandbox-files">任务文件（可选）</label>
+              <input id="sandbox-files" type="file" multiple disabled={readingFiles}
+                onChange={event => void loadSandboxFiles(event.target.files)} />
+              {fileError && <Banner tone="error">{fileError}</Banner>}
+              <p className="muted">最多 4 个 UTF-8 文件，每个不超过 16 KiB。</p>
+            </>}
+          </div>}
           <div><label htmlFor="task-input">任务说明</label><textarea id="task-input" required rows={6} maxLength={4000} value={input} onChange={event => setInput(event.target.value)} /></div>
           <div><label htmlFor="task-timeout">超时秒数（可选）</label><input id="task-timeout" type="number" min={1} max={120} value={timeout}
             onChange={event => setTimeoutSeconds(event.target.value)} /></div>
@@ -543,7 +578,8 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
             <div><label htmlFor="execution-id">Execution ID</label><input id="execution-id" required value={execution} onChange={event => setExecution(event.target.value)} /></div>
           </>}</>}
         </>}
-        <button type="submit" className="button primary" disabled={busy || !canSubmit}>{busy ? '正在提交…' : '提交任务'}</button>
+        <button type="submit" className="button primary" disabled={busy || !canSubmit ||
+          (mode === 'AGENT' && runtime === 'NATIVE' && sandbox && (readingFiles || !!fileError))}>{busy ? '正在提交…' : '提交任务'}</button>
       </form>
     </>}
   </section>

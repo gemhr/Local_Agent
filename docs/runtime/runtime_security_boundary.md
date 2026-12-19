@@ -115,6 +115,8 @@ socket、固定 input/output mount boundary、默认 `network none`、不继承 
 CPU/memory/PIDs limits 和 bounded protocol capture。生产 API/worker 不挂 Docker
 socket；MCP 当前仍不 sandboxed。
 
+内部 checkpointed Sandbox 的 Docker socket 仅由独立受信 Worker 使用。正式模式要求部署方同时启用 Worker 与 Manager。正式许可签名绑定安装、Deployment、Audience、Profile 和原 Operation。Manager 在 PostgreSQL、Arena 或 Worker 失效时关闭新执行准入，原资源继续受 Owner、Generation、Fence 和物理释放确认约束。Worker 使用固定 Supervisor 和受控 tmpfs，工作负载不能挂载宿主卷或控制 Docker 参数。合同见 [独立 Sandbox Worker](sandbox_worker.md)。
+
 Phase8 的 `workspace_read_file` / `workspace_write_file` 是独立的受限 Demo Workspace 业务工具：Model 仅能给出相对 `path`，Adapter 在业务 I/O 前以 canonical resolved candidate 相对固定 `data/demo_workspace` 的 containment 判定，拒绝 traversal、盘符/drive-relative、UNC、device/extended path 与 resolved symlink/junction escape。它们不进入 arbitrary filesystem read-roots 授权面；此 fixed-root containment 不是 generic filesystem Sandbox，也不扩大 `ResourceAuthorizationService` 的 Owner。
 
 Wiki write不复用Tool read Authority；`WikiCrawler`校验remote `sn` 为单一Windows leaf，并对最终`.md/.pdf` candidate执行configured-output-root containment。拒绝只记录 `WIKI_REMOTE_FILENAME_INVALID` / `WIKI_OUTPUT_PATH_DENIED`，不记录raw metadata/path。
@@ -136,7 +138,11 @@ Known Limitations：无密码登录、refresh token、OAuth、inbound TLS、WAF�
 | Inbound Local API TLS | `NOT_IMPLEMENTED` | 当前 certified boundary 仍是 numeric-loopback HTTP。 |
 | Inbound API rate limit | `SUPPORTED` | `/api/*` 使用 Principal authz domain 维度的 Redis Lua Token Bucket；超额为 429，Redis unavailable fail-closed 503。它不是 WAF 或 generic abuse protection。 |
 | Generic DLP | `NOT_IMPLEMENTED` | fixed safe projection与credential-specific controls不等于通用内容/PII分类和输出扫描。 |
-| Full Sandbox | `PARTIALLY_SUPPORTED` | 仅固定 `sandbox_execution_demo` 有真实 Docker local/demo containment；一般 Tool、MCP 和生产 API/worker 不自动 sandboxed。 |
+| Full Sandbox | `PARTIALLY_SUPPORTED` | 固定 `sandbox_execution_demo` 和 [独立 Worker 实验 Profile](sandbox_worker.md) 可在 Docker 中执行。一般 Tool、MCP 和主 API 无自动 Sandbox；持久写入未开放。 |
+
+任务快照验证 Profile 使用独立 Supervisor UID、受保护控制通道、内核子进程收口证据和
+Generation/Fence 快照发布校验。非受信脚本只在独享的有硬限额 tmpfs 中写入。
+持久文件由受信控制面独占，验证模式不启用 Native Tool Registry 接线或正式 Worker Ready。
 
 现有 Tool Permission、Risk/Approval、Resource Authorization、Payload Bounds 与 Context trust binding 都是 code-owned deterministic security controls；Model/User text不能直接重配置、关闭这些policy或把自身升级为security Authority。该事实不等价于完整Prompt Injection防护。
 

@@ -347,6 +347,7 @@ class DurableToolInvocationService:
         budget_repository: object | None = None, budget_operation: dict | None = None,
         remote_checkpoint_required: bool = False,
         remote_rejection_confirmed: bool = False,
+        absence_confirmed: bool = False,
     ) -> DurableToolInvocation:
         if not reason or len(reason) > 128:
             raise ValueError("uncertainty reason 必须是 bounded safe text")
@@ -365,10 +366,11 @@ class DurableToolInvocationService:
                 return self._record(row)
             if row.state != ToolInvocationState.STARTED.value:
                 raise ValueError("UNKNOWN 只能由 STARTED 产生")
-            if remote_checkpoint_required and (not row.remote_operation or remote_rejection_confirmed):
+            if absence_confirmed or (remote_checkpoint_required and (not row.remote_operation or remote_rejection_confirmed)):
                 row.state = ToolInvocationState.NOT_COMMITTED.value
                 row.last_safe_error_code = (
-                    "REMOTE_REJECTION_CONFIRMED" if remote_rejection_confirmed
+                    "PROVIDER_DID_NOT_START" if absence_confirmed
+                    else "REMOTE_REJECTION_CONFIRMED" if remote_rejection_confirmed
                     else "REMOTE_CHECKPOINT_NOT_REACHED"
                 )
                 row.version += 1

@@ -599,6 +599,7 @@ def register_default_tool_policies(
     *,
     tool_grants: Mapping[str, frozenset[str]] | None = None,
     business_tool_definitions: tuple = (),
+    sandbox_approval_required: bool = True,
 ) -> None:
     """注册生产 Tool policy（每条 explicit ALLOW，无 implicit default allow）。
 
@@ -655,6 +656,7 @@ def register_default_tool_policies(
             agent_id for agent_id in registered_agent_ids
             if tool_name in catalog._agent_registry.resolve(agent_id).actual_allowed_tools
         )
+
         catalog.register(
             ToolPolicy(
                 tool_name=tool_name,
@@ -667,6 +669,14 @@ def register_default_tool_policies(
                 ),
             )
         )
+
+    for tool_name in sorted({"execute_python", "execute_shell"} & catalog._tool_registry.registered_names):
+        catalog.register(ToolPolicy(
+            tool_name=tool_name, allowed_agent_ids=frozenset(
+                agent_id for agent_id in registered_agent_ids
+                if tool_name in catalog._agent_registry.resolve(agent_id).actual_allowed_tools
+            ), approval_required_threshold=ToolRiskLevel.MEDIUM if sandbox_approval_required else ToolRiskLevel.HIGH,
+        ))
 
     for definition in business_tool_definitions:
         try:
@@ -688,7 +698,9 @@ def builtin_tool_permission_seed(tool_names: frozenset[str], registered_agent_id
     """将现有平台 builtin permission seeds 输入 startup catalog compiler。"""
     result = {}
     for name in tool_names:
-        if name == "stage8_start_execution":
+        if name in {"execute_python", "execute_shell"}:
+            allowed = frozenset({"core_router"})
+        elif name == "stage8_start_execution":
             allowed = _STAGE8_START_AGENT_IDS
         elif name == "stage8_create_ticket":
             allowed = _STAGE8_TICKET_AGENT_IDS

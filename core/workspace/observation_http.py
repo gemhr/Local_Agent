@@ -4,7 +4,7 @@ from dataclasses import asdict
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from core.workspace.http import Actor
 from core.workspace.observations import approval_page, run_result, task_detail, task_page
@@ -27,8 +27,43 @@ async def tasks(request: Request, principal: Actor, space_id: UUID | None = None
 @router.get("/workspace/tasks/{kind}/{task_id}")
 async def detail(request: Request, principal: Actor, kind: Kind, task_id: UUID):
     state = request.app.state
-    return await task_detail(state.workspace_service.database, state.agent_application_service, state.workflow_service,
-                             state.authorization_service, principal, kind, str(task_id))
+    result = await task_detail(state.workspace_service.database, state.agent_application_service, state.workflow_service,
+                               state.authorization_service, principal, kind, str(task_id))
+    manager = getattr(state, "sandbox_manager", None)
+    if kind == "AGENT" and result["owner_user_id"] == principal.user_id and manager and manager.formal:
+        from core.sandbox.artifacts import product_status
+        from core.sandbox.manager import SandboxError
+        try:
+            status = await product_status(manager, principal, str(task_id))
+        except SandboxError:
+            status = {"state": "INDETERMINATE", "executions": [], "artifacts": []}
+        if status is not None:
+            result["sandbox"] = status
+    return result
+
+
+@router.get("/workspace/tasks/AGENT/{task_id}/sandbox-artifacts/{snapshot_id}")
+async def sandbox_artifact(request: Request, principal: Actor, task_id: UUID, snapshot_id: UUID,
+                           path: str = Query(min_length=1, max_length=259)):
+    from core.sandbox.artifacts import download
+    from core.sandbox.manager import SandboxError
+    state = request.app.state
+    await state.authorization_service.authorize(principal, "RUN", str(task_id), "READ")
+    manager = getattr(state, "sandbox_manager", None)
+    item = None
+    if manager and manager.formal:
+        try:
+            item = await download(manager, principal, str(task_id), snapshot_id, path)
+        except SandboxError as exc:
+            if str(exc) != "SANDBOX_TASK_NOT_FOUND":
+                raise HTTPException(503, "SANDBOX_ARTIFACT_UNAVAILABLE") from None
+    if item is None:
+        raise HTTPException(404, "SANDBOX_ARTIFACT_NOT_FOUND")
+    content, media_type = item
+    return Response(content, media_type=media_type, headers={
+        "Content-Disposition": f'attachment; filename="{path.rsplit("/", 1)[-1]}"',
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+    })
 
 
 @router.get("/workspace/approvals")

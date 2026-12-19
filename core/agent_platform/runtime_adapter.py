@@ -37,6 +37,7 @@ class RuntimeRequest:
     before_dispatch: Callable[..., Awaitable[None]] | None = field(default=None, repr=False)
     workspace_volume_generation: str | None = None
     ordinary_chat: bool = False
+    sandbox_task: bool = False
     chat_model_profile: str | None = None
     chat_use_knowledge: bool = False
 
@@ -157,8 +158,16 @@ class NativeRuntimeAdapter:
         wire_adapter = ChatStreamCompatibilityAdapter()
         started = False
         terminal_control = None
+        loop = {}
+        if request.sandbox_task:
+            from core.runtime.agent_loop.contracts import LOOP_POLICY_V2, LoopPolicyV2
+
+            loop = {"execution_policy": LOOP_POLICY_V2, "loop_policy": LoopPolicyV2(
+                max_model_calls=6, max_tool_calls=4, max_retries=0, max_iterations=6, max_elapsed_seconds=120,
+                max_batch_size=1, max_batch_concurrency=1,
+            )}
         async with aclosing(self._chat_service.stream_coordinated_agent_events(
-            request.agent_id, request.input, _result_out=results, **self._chat_kwargs(request),
+            request.agent_id, request.input, _result_out=results, **self._chat_kwargs(request), **loop,
             **({"require_new_run": True} if request.require_new_run else {}),
             **({"ordinary_chat": True} if request.ordinary_chat else {}),
             **({"chat_model_profile": request.chat_model_profile} if request.chat_model_profile else {}),

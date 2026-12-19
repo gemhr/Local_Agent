@@ -1,0 +1,6 @@
+**
+!core/
+!core/sandbox/
+!core/sandbox/worker/
+core/sandbox/worker/**
+!core/sandbox/worker/*.py

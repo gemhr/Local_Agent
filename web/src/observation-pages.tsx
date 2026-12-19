@@ -36,9 +36,16 @@ type Step = {
 type OracleResult = { case_id: string; expected_value: number; actual_value: number | null; oracle_status: string; reason: string | null }
 type Replay = { replay_id: string; technical_status: string; receipt_digest: string; results: Record<'baseline' | 'candidate', OracleResult[]> }
 type RepairGate = { decision: 'PASS' | 'FAIL' | 'BLOCKED'; url: string; baseline_run_id: string; candidate_run_id: string }
+type SandboxArtifact = { snapshot_id: string; workspace_version: number; path: string; size: number }
+type SandboxStatus = {
+  state: string; artifacts: SandboxArtifact[];
+  executions: { execution_id: string; generation: number; state: string; error?: string;
+    receipt?: { stdout?: string; stderr?: string; truncated?: boolean } }[]
+}
 type Detail = Task & {
   result?: Result; configuration_revision?: number; runtime_instance_id?: string; input_digest?: string
   resource_status?: string; cancel_reason?: string
+  sandbox?: SandboxStatus
   workflow?: {
     approval?: Approval; steps: Step[]; status: string; current_step: string; reason?: string
     repair_artifact_available?: boolean
@@ -277,13 +284,32 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
     }
   }
 
+  async function downloadArtifact(artifact: SandboxArtifact) {
+    try {
+      const blob = await api.downloadSandboxArtifact(id, artifact.snapshot_id, artifact.path)
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(blob)
+      link.download = artifact.path.split('/').at(-1)!
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+    } catch (failure) {
+      setMessage({ tone: 'error', text: errorText(failure) })
+    }
+  }
+
   if (!task) return query.error ? <Banner tone="error">{query.error}</Banner>
     : <p className="panel state" role="status">正在读取任务详情…</p>
 
   const current = wf?.steps.find(step => step.step_id === wf.current_step)
   const observed = current?.platform_run_id ?? wf?.steps.find(step => step.platform_run_id)?.platform_run_id
   const eventRunId = kind === 'AGENT' ? task.task_id : selectedRun ?? observed
-  const live = (task.status === 'RUNNING' || task.status === 'CANCELLING') && (!wf || eventRunId === observed)
+  const live = ['RUNNING', 'CANCELLING', 'WAITING_APPROVAL'].includes(task.status) && (!wf || eventRunId === observed)
+  const sandboxLabels: Record<string, string> = {
+    WAITING_FOR_TOOL: '等待工具调用', QUEUED: '等待资源', PROVISIONING: '正在创建 Sandbox',
+    RESERVED: '等待执行', SUBMITTED: '正在执行', QUIESCING: '正在提交 Workspace',
+    PUBLISHING: '正在确认发布', INDETERMINATE: '待确认', CANCEL_PENDING: '取消中',
+    NOT_STARTED: '未开始', TIMED_OUT: '执行超时',
+  }
   return <>
     <header className="page-heading task-heading"><div>
       <Link className="text-button" to={`/tasks?space=${task.space_id}`}>任务看板</Link>
@@ -293,6 +319,21 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
     {message && <Banner tone={message.tone}>{message.text}</Banner>}
     <div className="observation-layout">
       <div className="space-detail">
+        {task.sandbox && <section className="panel">
+          <header className="panel-heading"><h2>Sandbox</h2>
+            <span>{sandboxLabels[task.sandbox.state] ?? labels[task.sandbox.state] ?? task.sandbox.state}</span></header>
+          {task.sandbox.executions.map(execution => <details key={execution.execution_id}>
+            <summary>执行 · 代次 {execution.generation} · {sandboxLabels[execution.state] ?? labels[execution.state] ?? execution.state}</summary>
+            {execution.error && <p>{execution.error}</p>}
+            {execution.receipt?.stdout && <pre className="instructions">{execution.receipt.stdout}</pre>}
+            {execution.receipt?.stderr && <pre className="instructions">{execution.receipt.stderr}</pre>}
+            {execution.receipt?.truncated && <p>输出已截断。</p>}
+          </details>)}
+          {task.sandbox.artifacts.map(artifact => <div key={`${artifact.snapshot_id}:${artifact.path}`} className="form-actions">
+            <span>{artifact.path} · Workspace v{artifact.workspace_version} · {artifact.size} 字节</span>
+            <button type="button" className="button secondary" onClick={() => void downloadArtifact(artifact)}>下载产物</button>
+          </div>)}
+        </section>}
         {wf?.repair_context && <section className="panel">
           <header className="panel-heading"><h2>CI 修复证据</h2></header>
           <dl className="facts">
@@ -376,7 +417,8 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
           {step.platform_run_id && <button className="text-button" onClick={() => setSelectedRun(step.platform_run_id!)}>查看此步骤事件</button>}
         </li>)}</ol> : <section className="panel"><ResultPanel result={task.result} /></section>}
         {selectedRun && <button className="button secondary" onClick={() => setSelectedRun(undefined)}>跟踪当前步骤</button>}
-        {eventRunId && <RunEvents key={eventRunId} api={api} runId={eventRunId} active={live} onRevoked={query.clear} />}
+        {eventRunId && <RunEvents key={eventRunId} api={api} runId={eventRunId} active={live}
+          approvals={!!task.sandbox} onRevoked={query.clear} />}
       </div>
       <aside className="panel task-meta">
         <header className="panel-heading"><Clock3 size={18} /><h2>执行信息</h2></header>

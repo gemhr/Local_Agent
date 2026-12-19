@@ -1,0 +1,6 @@
+**
+!core/
+!core/sandbox/
+!core/sandbox/worker/
+!core/sandbox/worker/task_supervisor.py
+!core/sandbox/worker/workspace_bundle.py

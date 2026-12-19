@@ -36,7 +36,14 @@ async def check_mcp_server(space_id: UUID, server_id: str, principal: Actor, req
 
 @router.get("/execution-catalog")
 async def execution_catalog(space_id: UUID, principal: Actor, request: Request):
-    return await request.app.state.workspace_configuration.get_catalog(principal, space_id)
+    state = request.app.state
+    catalog = await state.workspace_configuration.get_catalog(principal, space_id)
+    manager = getattr(state, "sandbox_manager", None)
+    if manager and manager.formal:
+        for agent in catalog["agents"]:
+            definition = state.agent_application_service.workspace_text_agent(agent["id"], agent["version"])
+            agent["sandbox_available"] = bool({"execute_python", "execute_shell"} & definition.allowed_tools)
+    return catalog
 
 
 @router.get("/runtime-instances")

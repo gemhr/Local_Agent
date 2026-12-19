@@ -988,6 +988,7 @@ class Settings:
     rag_cache_max_value_bytes: int = 262144
     rate_limit_enabled: bool = True
     session_idle_timeout_seconds: int = 120
+    sandbox_manager_configuration_path: str = ""
     workspace_shared_kb: bool = False
     workspace_evaluation_origin: str = ""
     workspace_evaluation_signing_key: str = field(default="", repr=False)
@@ -1763,6 +1764,7 @@ class Settings:
             rag_cache_max_value_bytes=_env_strict_int("LOCAL_AGENT_RAG_CACHE_MAX_VALUE_BYTES", 262144, minimum=1),
             rate_limit_enabled=_env_strict_bool("LOCAL_AGENT_RATE_LIMIT_ENABLED", True),
             session_idle_timeout_seconds=_env_strict_int("LOCAL_AGENT_SESSION_IDLE_TIMEOUT_SECONDS", 120, minimum=1),
+            sandbox_manager_configuration_path=os.getenv("LOCAL_AGENT_SANDBOX_MANAGER_CONFIG_FILE", "").strip(),
             workspace_shared_kb=_env_strict_bool("LOCAL_AGENT_WORKSPACE_SHARED_KB", False),
             workspace_evaluation_origin=os.getenv("LOCAL_AGENT_EVALUATION_ORIGIN", ""),
             workspace_evaluation_signing_key=os.getenv("LOCAL_AGENT_EVALUATION_SIGNING_KEY", ""),

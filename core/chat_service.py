@@ -258,6 +258,8 @@ class ChatService:
         ordinary_chat: bool = False,
         chat_model_profile: str | None = None,
         chat_use_knowledge: bool = False,
+        execution_policy=None,
+        loop_policy=None,
     ) -> AsyncIterator[RuntimeEvent]:
         """以 Producer Task + 单 Consumer Channel 暴露真实 Coordinated 事件流。"""
         if self._coordinated_runtime_factory is None:
@@ -287,6 +289,7 @@ class ChatService:
             **({"ordinary_chat": True} if ordinary_chat else {}),
             **({"chat_model_profile": chat_model_profile} if chat_model_profile else {}),
             **({"chat_use_knowledge": True} if chat_use_knowledge else {}),
+            **({"execution_policy": execution_policy, "loop_policy": loop_policy} if execution_policy else {}),
         )
         try:
             async for event in events:
@@ -409,6 +412,8 @@ class ChatService:
         ordinary_chat: bool = False,
         chat_model_profile: str | None = None,
         chat_use_knowledge: bool = False,
+        execution_policy=None,
+        loop_policy=None,
     ) -> AsyncIterator[RuntimeEvent]:
         """Run the sole production coordinated event path through the factory.
 
@@ -437,6 +442,7 @@ class ChatService:
             **({"chat_use_knowledge": True} if chat_use_knowledge else {}),
             **({"workflow_dispatch_token": workflow_dispatch_token} if workflow_dispatch_token else {}),
             **({"adaptive_route": adaptive_route} if adaptive_route is not None else {}),
+            **({"execution_policy": execution_policy, "loop_policy": loop_policy} if execution_policy else {}),
         )
         consumer = self._consume_scope_events(
             scope,

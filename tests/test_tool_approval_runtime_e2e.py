@@ -15,6 +15,7 @@ request -> wait -> approve(reject/claim)，验证：
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import threading
 
 import pytest
@@ -34,10 +35,11 @@ from core.runtime.approval import (
 from core.runtime.cancellation import CancellationReason
 from core.runtime.events import RuntimeEventType
 from tests._runtime_assembly_fixtures import FakeRouter, make_services
+from tests._pg_fixtures import clean_database
 
 
-def _event_records(services, run_id: str):
-    return services.event_journal.read_after(run_id, 0, 1000)
+async def _event_records(services, run_id: str):
+    return await services.event_journal.read_after(run_id, 0, 1000)
 
 
 class ApprovalDriverRouter(FakeRouter):
@@ -125,11 +127,24 @@ async def _poll(condition, timeout=15.0):
     return condition()
 
 
-async def _start_run(router, **scope_kwargs):
-    services = make_services(snapshot_enabled=False)
+async def _start_run(router, database, **scope_kwargs):
+    from core.runtime.durable_approval import DurableApprovalService
+    from core.runtime.event_journal_store import PostgresRunEventJournal
+    from core.persistence.repositories.execution import DurableExecutionRepository
+    from core.runtime.run_control import DurableRunControlService
+
+    control = DurableRunControlService(database)
+    services = replace(make_services(snapshot_enabled=False), event_journal=PostgresRunEventJournal(database),
+                       durable_approval=DurableApprovalService(database), durable_run_control=control)
     registry = services.run_registry
-    scope = await CoordinatedRuntimeFactory(router, services).create_run_scope(
-        "core_router", "question", **scope_kwargs
+    from core.runtime.agent_registry import DEFAULT_AGENT_REGISTRY
+    from core.agent_platform.registry import AgentRegistrationBundle, compile_agent_catalog
+
+    compiled = compile_agent_catalog(AgentRegistrationBundle(registrations=()),
+        builtin_registrations=tuple(DEFAULT_AGENT_REGISTRY.resolve(name) for name in DEFAULT_AGENT_REGISTRY.agent_ids))
+    scope = await CoordinatedRuntimeFactory(router, services, agent_registry=compiled.agent_registry,
+        execution_repository=DurableExecutionRepository(database, control)).create_run_scope(
+        "core_router", "question", persist=False, **scope_kwargs
     )
     run_id = scope.run_id
     execute_task = asyncio.create_task(scope.execute())
@@ -140,8 +155,8 @@ async def _start_run(router, **scope_kwargs):
 async def _wait_approval_pending(services, run_id, controller_holder):
     """等待出现 TOOL_APPROVAL_REQUESTED 且 controller 有 pending。"""
 
-    def _state():
-        records = _event_records(services, run_id)
+    for _ in range(300):
+        records = await _event_records(services, run_id)
         requested = [
             r
             for r in records
@@ -150,11 +165,8 @@ async def _wait_approval_pending(services, run_id, controller_holder):
         controller = controller_holder.get("controller")
         if requested and controller is not None and controller.pending_count() >= 1:
             return (requested, controller)
-        return None
-
-    result = await _poll(lambda: _state())
-    assert result is not None, "approval request 未产生"
-    return result
+        await asyncio.sleep(.025)
+    pytest.fail("approval request 未产生")
 
 
 def _controller_of(scope) -> ToolApprovalController:
@@ -162,9 +174,9 @@ def _controller_of(scope) -> ToolApprovalController:
 
 
 @pytest.mark.asyncio
-async def test_scope_has_exactly_one_run_scoped_controller():
+async def test_scope_has_exactly_one_run_scoped_controller(clean_database):
     router = ApprovalDriverRouter(approve=True)
-    services, registry, scope, run_id, execute_task = await _start_run(router)
+    services, registry, scope, run_id, execute_task = await _start_run(router, clean_database)
     holder = {}
     try:
         controller = await _poll(
@@ -192,9 +204,9 @@ async def test_scope_has_exactly_one_run_scoped_controller():
 
 
 @pytest.mark.asyncio
-async def test_registry_command_surface_approve_executes_once():
+async def test_registry_command_surface_approve_executes_once(clean_database):
     router = ApprovalDriverRouter(approve=True)
-    services, registry, scope, run_id, execute_task = await _start_run(router)
+    services, registry, scope, run_id, execute_task = await _start_run(router, clean_database)
     holder = {}
     try:
         controller = await _poll(
@@ -221,18 +233,13 @@ async def test_registry_command_surface_approve_executes_once():
         assert run_result.status is RunStatus.SUCCEEDED
         assert run_result.stop_reason is StopReason.COMPLETED
         assert router.executed == 1
-        records = _event_records(services, run_id)
-        types = [r.event_type for r in records]
-        requested_idx = types.index(RuntimeEventType.TOOL_APPROVAL_REQUESTED)
-        decided_idx = types.index(RuntimeEventType.TOOL_APPROVAL_DECIDED)
-        assert requested_idx < decided_idx
-        decided = [
-            r
-            for r in records
-            if r.event_type is RuntimeEventType.TOOL_APPROVAL_DECIDED
-        ]
-        assert decided[0].safe_payload["decision_status"] == "APPROVED"
-        assert decided[0].safe_payload["actor_id_digest"] is not None
+        from core.persistence.models import DurableApprovalRow
+        records = await _event_records(services, run_id)
+        async with clean_database.session() as session:
+            decision = await session.get(DurableApprovalRow, approval_id)
+        assert decision.decision == "APPROVE"
+        assert decision.actor_id_digest is not None
+        assert requested[0].emitted_at <= decision.decided_at
         # 无 raw args / path。
         for r in records:
             if r.event_type in {
@@ -245,9 +252,9 @@ async def test_registry_command_surface_approve_executes_once():
 
 
 @pytest.mark.asyncio
-async def test_registry_command_surface_reject_fails_step():
+async def test_registry_command_surface_reject_fails_step(clean_database):
     router = ApprovalDriverRouter(approve=False)
-    services, registry, scope, run_id, execute_task = await _start_run(router)
+    services, registry, scope, run_id, execute_task = await _start_run(router, clean_database)
     holder = {}
     try:
         controller = await _poll(
@@ -270,7 +277,7 @@ async def test_registry_command_surface_reject_fails_step():
         assert run_result.failed_step_ids == ("answer",)
         assert router.executed == 0
         assert router.rejected_steps == ["answer"]
-        records = _event_records(services, run_id)
+        records = await _event_records(services, run_id)
         assert not any(
             r.event_type is RuntimeEventType.TOOL_STARTED for r in records
         )
@@ -291,9 +298,9 @@ async def test_registry_command_surface_reject_fails_step():
 
 
 @pytest.mark.asyncio
-async def test_pending_cancel_invalidates_and_late_approve_zero_execution():
+async def test_pending_cancel_invalidates_and_late_approve_zero_execution(clean_database):
     router = ApprovalDriverRouter(approve=True)
-    services, registry, scope, run_id, execute_task = await _start_run(router)
+    services, registry, scope, run_id, execute_task = await _start_run(router, clean_database)
     holder = {}
     try:
         controller = await _poll(
@@ -303,6 +310,7 @@ async def test_pending_cancel_invalidates_and_late_approve_zero_execution():
         requested, controller = await _wait_approval_pending(services, run_id, holder)
         approval_id = requested[0].safe_payload["approval_id"]
         # cancel Run。
+        await services.durable_run_control.request_cancel(run_id, CancellationReason.REQUEST_CANCELLED.value)
         scope.request_cancel(CancellationReason.REQUEST_CANCELLED)
         # late approve（worker 尚未 claim）：controller 已失效，approve 不授权执行。
         approval_request = controller.get(approval_id)
@@ -322,7 +330,7 @@ async def test_pending_cancel_invalidates_and_late_approve_zero_execution():
         # wait_for_decision 观察到 cancellation 后经 raise_if_inactive 上抛，
         # 不会到达 claim；不产生任何 tool 执行。
         assert router.late_after_cancel == []
-        records = _event_records(services, run_id)
+        records = await _event_records(services, run_id)
         assert not any(
             r.event_type is RuntimeEventType.TOOL_STARTED for r in records
         )

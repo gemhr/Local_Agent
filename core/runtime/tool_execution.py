@@ -422,6 +422,7 @@ class ToolAttemptExecutor:
 
         async def mark_durable_unknown(
             reason: str, provider_operation_id: str | None = None, *, remote_rejection_confirmed: bool = False,
+            absence_confirmed: bool = False,
         ) -> None:
             nonlocal durable_finalized, durable_unknown
             if not durable_started or durable_finalized or durable_invocation_service is None:
@@ -434,10 +435,11 @@ class ToolAttemptExecutor:
                 provider_operation_id=provider_operation_id,
                 **(dict(remote_checkpoint_required=True, remote_rejection_confirmed=remote_rejection_confirmed)
                    if require_checkpoint else {}),
+                **({"absence_confirmed": True} if absence_confirmed else {}),
                 **budget_kwargs,
             )
             durable_finalized = True
-            if require_checkpoint and record.state.value == "NOT_COMMITTED":
+            if record.state.value == "NOT_COMMITTED":
                 tracker.resolve_authoritative(ToolSideEffectState.NOT_STARTED)
             else:
                 durable_unknown = True
@@ -674,12 +676,18 @@ class ToolAttemptExecutor:
                 )
             raise ToolAttemptFailed(error) from None
         except ToolAdapterInvocationError as exc:
+            confirmed_no_script = (
+                spec.sandbox_policy.policy_id == "workspace-checkpointed"
+                and exc.side_effect_state_authoritative
+                and exc.side_effect_state is ToolSideEffectState.NOT_STARTED
+            )
             await mark_durable_unknown(
                 "PROVIDER_ERROR_OUTCOME_UNCERTAIN",
                 remote_rejection_confirmed=(
                     exc.side_effect_state_authoritative
                     and exc.side_effect_state is ToolSideEffectState.NOT_STARTED
                 ),
+                absence_confirmed=confirmed_no_script,
             )
             if exc.side_effect_state_authoritative:
                 tracker.resolve_authoritative(exc.side_effect_state)
