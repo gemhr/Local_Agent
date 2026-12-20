@@ -31,6 +31,7 @@ from core.agent_router import AgentRouter
 from core.workspace.http import router as workspace_router
 from core.workspace.configuration import WorkspaceConfiguration
 from core.workspace.execution_http import router as workspace_execution_router
+from core.workspace.mission_http import router as workspace_mission_router
 from core.workspace.personal_runtime_devices import PersonalRuntimeDevices
 from core.workspace.personal_runtime_dispatch import PersonalRuntimeDispatch
 from core.workspace.personal_runtime_http import connector_router, workspace_router as personal_runtime_router
@@ -1887,9 +1888,18 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(app.state.personal_runtime_dispatch.maintain())
             if app.state.personal_runtime_dispatch is not None else None
         )
+        mission_worker = None
+        if workflow_service is not None and settings.mission_scheduler_enabled:
+            from core.agent_platform.mission_scheduler import MissionScheduler
+            scheduler = MissionScheduler(persistence_database, workflow_service)
+            mission_worker = asyncio.create_task(scheduler.run(), name="mission-scheduler")
+        app.state.mission_worker = mission_worker
         try:
             yield
         finally:
+            if mission_worker:
+                scheduler.stop.set()
+                await mission_worker
             if personal_recovery is not None:
                 personal_recovery.cancel()
                 await asyncio.gather(personal_recovery, return_exceptions=True)
@@ -4299,6 +4309,7 @@ v1_router.include_router(workspace_router)
 v1_router.include_router(workspace_chat_router)
 v1_router.include_router(workspace_evaluation_router)
 v1_router.include_router(workspace_execution_router)
+v1_router.include_router(workspace_mission_router)
 v1_router.include_router(personal_runtime_router)
 v1_router.include_router(workspace_observation_router)
 app.include_router(v1_router)

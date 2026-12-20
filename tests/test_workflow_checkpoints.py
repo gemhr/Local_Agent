@@ -58,3 +58,69 @@ async def test_owner_fence_and_pending_budget(clean_database):
         assert row.checkpoint["remaining"] == dict(models=1, tools=1, visits=1, runs=1, input_tokens=8, output_tokens=1, total_tokens=9)
         assert list(await session.scalars(select(WorkflowTaskEventRow.kind).where(
             WorkflowTaskEventRow.task_id == key).order_by(WorkflowTaskEventRow.sequence))) == ["RESERVED", "SETTLED"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_scan_survives_lock_timeout(clean_database, monkeypatch):
+    from sqlalchemy import text
+    from core.agent_platform import task_loop
+    from core.agent_platform.workflow import WorkflowService
+    from core.persistence.errors import PersistenceError, DatabaseErrorCode
+    from tests._pg_fixtures import Database, DatabaseConfig, test_database_url
+
+    db = Database(DatabaseConfig(test_database_url(), lock_timeout_ms=300))
+    service = WorkflowService(WorkflowRepository(db), {}, None, None, None, None, None)
+    failed, recovered = asyncio.Event(), asyncio.Event()
+    scan = task_loop.reconcile_tasks
+
+    async def observe(database):
+        try:
+            await scan(database)
+        except PersistenceError as error:
+            assert error.error_code == DatabaseErrorCode.DATABASE_LOCK_TIMEOUT
+            failed.set()
+            raise
+        recovered.set()
+
+    monkeypatch.setattr(task_loop, "reconcile_tasks", observe)
+    try:
+        async with clean_database.transaction() as s:
+            await s.execute(text("LOCK TABLE workflow_runs IN ACCESS EXCLUSIVE MODE"))
+            service.start_recovery()
+            task = service._recovery
+            service.start_recovery()
+            assert service._recovery is task
+            await asyncio.wait_for(failed.wait(), 4)
+        await asyncio.wait_for(recovered.wait(), 9)
+        assert not task.done()
+    finally:
+        await asyncio.wait_for(service.close(), 2)
+        await db.engine.dispose()
+    service.start_recovery()
+    assert task.cancelled() and service._recovery is task
+
+
+@pytest.mark.asyncio
+async def test_recovery_failure_restart_and_backoff_shutdown(clean_database, monkeypatch):
+    from core.agent_platform import task_loop
+    from core.agent_platform.workflow import WorkflowService
+    from core.persistence.errors import PersistenceError, DatabaseErrorCode
+
+    service = WorkflowService(WorkflowRepository(clean_database), {}, None, None, None, None, None)
+    retrying = asyncio.Event()
+
+    async def fail(db):
+        if not service._recovery.done() and service._recovery is first:
+            raise PersistenceError(DatabaseErrorCode.DATABASE_SCHEMA_INCOMPATIBLE, operation="transaction")
+        retrying.set()
+        raise PersistenceError(DatabaseErrorCode.DATABASE_UNAVAILABLE, operation="transaction")
+
+    monkeypatch.setattr(task_loop, "reconcile_tasks", fail)
+    service.start_recovery()
+    first = service._recovery
+    with pytest.raises(PersistenceError):
+        await first
+    service.start_recovery()
+    await asyncio.wait_for(retrying.wait(), 2)
+    await asyncio.wait_for(service.close(), 2)
+    assert service._recovery.cancelled()

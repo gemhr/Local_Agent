@@ -94,4 +94,7 @@ async def confirm_action(service, principal, incident_id, action_id, body):
             source_kind="HUMAN_MANUAL", changes=frozen["changes"])
         incident.status = "PENDING_VERIFICATION"
         await session.flush()
+        from core.agent_platform.mission_ci import record
+        await record(session, instance, "ACTION", row.action_id, row.confirmed_at,
+                     dict(incident=incident_id, action=row.action_id, digest=row.preview_digest))
         return action_payload(row, instance.state_revision)

@@ -1027,6 +1027,7 @@ class Settings:
     opencode_instances: tuple[OpenCodeInstanceSettings, ...] = ()
     dsh_instance: DshInstanceSettings | None = None
     personal_dsh_image: str | None = None
+    mission_scheduler_enabled: bool = False
 
     @classmethod
     def load(cls) -> "Settings":
@@ -1631,6 +1632,7 @@ class Settings:
             embedding_batch_size=_env_strict_int(
                 "LOCAL_AGENT_EMBEDDING_BATCH_SIZE", 8, minimum=1
             ),
+            mission_scheduler_enabled=_env_strict_bool("LOCAL_AGENT_MISSION_SCHEDULER_ENABLED", False),
             snapshot_store_enabled=_env_strict_bool(
                 "LOCAL_AGENT_SNAPSHOT_ENABLED", False
             ),

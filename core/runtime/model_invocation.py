@@ -1232,6 +1232,10 @@ class ModelInvocationRouter:
 
                 if guard is not None:
                     guard.check(async_submit)
+                if mission_guard := getattr(run_context, "mission_guard", None):
+                    if not async_submit:
+                        raise ValueError("MISSION_AUTHORITY_REQUIRED")
+                    async_submit(mission_guard())
                 if isinstance(adapter, GeneratorModelAdapter) and async_submit is not None:
                     async def accept_delta(text: str) -> None:
                         nonlocal accepted_output

@@ -42,6 +42,12 @@ class IncidentService:
                     status="OPEN", session_id=str(uuid4()), created_at=execution.completed_at)
                 session.add(incident)
                 await session.flush()
+            if created:
+                from core.agent_platform.mission_ci import record
+                await record(session, await session.get(ScenarioInstanceRow, instance_id), "EXECUTION",
+                    execution.execution_id, execution.completed_at, dict(execution=execution.execution_id,
+                    incident=incident.incident_id if incident else None, case=execution.case_id,
+                    environment=execution.environment_id, digest=execution.evidence_digest))
             return execution, incident, created
 
     async def owned_incident(self, session, principal, incident_id, *, lock=False):

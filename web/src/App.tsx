@@ -1,3 +1,4 @@
+import { Missions } from './mission-pages'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, NavLink, Navigate, Route, Routes, useNavigate, useSearchParams } from 'react-router'
 import {
@@ -164,6 +165,7 @@ function Workspace({ session, onLogout }: { session: Session; onLogout: () => vo
         <NavLink to={`/${search}`} end><House size={18} /> <span>Workspace 首页</span></NavLink>
         <NavLink to={`/chat${search}`}><Bot size={18} /> <span>普通聊天</span></NavLink>
         <NavLink to={`/evaluations${search}`}><Activity size={18} /> <span>评测中心</span></NavLink>
+        {selected?.kind === 'PERSONAL' && <NavLink to={`/missions${search}`}><Activity size={18} /><span>长期任务</span></NavLink>}
         <NavLink to={`/tasks${search}`} end><ListTodo size={18} /> <span>我的任务</span></NavLink>
         <NavLink to={`/approvals${search}`}><ClipboardCheck size={18} /> <span>审批中心</span></NavLink>
         <NavLink to={`/agents${search}`}><Bot size={18} /> <span>Agent</span></NavLink>
@@ -206,6 +208,7 @@ function Workspace({ session, onLogout }: { session: Session; onLogout: () => vo
               <Route path="/agents" element={<AgentsPage key={selected.id} api={session.api} space={selected} />} />
               <Route path="/workflows" element={<WorkflowsPage key={selected.id} api={session.api} space={selected} />} />
               <Route path="/runtime" element={<RuntimePage key={selected.id} api={session.api} space={selected} />} />
+              <Route path="/missions/:id?" element={<Missions key={selected.id} api={session.api} space={selected} />} />
               <Route path="/tasks/new" element={<TasksPage key={selected.id} api={session.api} space={selected} />} />
               <Route path="/tasks" element={<TaskBoard key={selected.id} api={session.api} space={selected} />} />
               <Route path="/tasks/:kind/:taskId" element={<TaskDetailPage api={session.api} />} />

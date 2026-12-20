@@ -65,6 +65,7 @@ async def create_verification(service, principal, incident_id, body):
             raise CIError("CI_VERIFICATION_CASES_INVALID", 422)
         verification_id = str(uuid4())
         items, completed = [], None
+        references = []
         for case_id in required:
             # 仅此人工验证路径不创建 FAIL Incident；执行和证据仍逐条追加。
             execution, _ = await execute_instance(session, principal, instance.instance_id,
@@ -73,6 +74,8 @@ async def create_verification(service, principal, incident_id, body):
                 asset_digest=instance.current_state.get("case_asset", {}).get("asset_digest"),
                 _verification=dict(incident_id=incident_id, verification_id=verification_id) if "workflow_source" in instance.current_state else None)
             items.append(dict(case_id=case_id, execution_id=execution.execution_id))
+            references.append(dict(case=case_id, execution=execution.execution_id,
+                environment=execution.environment_id, digest=execution.evidence_digest))
             completed = execution.completed_at
         row = IncidentVerificationRow(verification_id=verification_id, incident_id=incident_id,
             instance_id=instance.instance_id, request_id=str(body.request_id), mode=body.mode,
@@ -80,6 +83,9 @@ async def create_verification(service, principal, incident_id, body):
             requested_case_ids=required, items=items, created_by_user_id=principal.user_id, completed_at=completed)
         session.add(row)
         await session.flush()
+        from core.agent_platform.mission_ci import record
+        await record(session, instance, "VERIFICATION", verification_id, completed,
+                     dict(incident=incident_id, verification=verification_id, origin=origin.execution_id, items=references))
         return await verification_payload(session, row, origin)
 
 

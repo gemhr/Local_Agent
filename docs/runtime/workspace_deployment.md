@@ -56,3 +56,14 @@ uv run python server.py
 动态任务按材料顺序采集首条匹配。多个独立候选会增加首条来源复核，后续证据同时匹配并更新既有目标时使旧引用与依赖闭包失效。顺序不符可改取符合顺序的行，引用错误可收窄到指定源行。重规划沿用原额度并保留历史计划、失效引用和独立成果。无可行路径、无进展或额度不足时停止。
 - 详情 `GET /api/v1/workspace/tasks/WORKFLOW/{task_id}` 的 loop 返回版本、证据引用和余额。追加 `/events?after_cursor=N` 按任务序号短连接补流，409 时刷新快照。产物为依托原 Run 已确认输出的文本摘要引用。任务操作 `POST /api/v1/spaces/{space_id}/task-loops/{task_id}/{action}` 需 request_id、revision、visit、digest。approve 和 reject 还需 binding，WAIT_USER 的 resume 需 supplement。cancel 先封锁新派发，未证实终止的 Run 继续对账。截止也向原 Run 请求取消，UNKNOWN 或 DEADLINE_UNKNOWN 保留预约，约每 30 秒按原 ID 重查。只有可信终态才结算，迟到产物仅记录在历史访问中，不恢复推进。
 - WorkflowService 周期扫描仅对账既有事实。无人登录时不发起新执行。LOGIN_REQUIRED 可由原发起人重新鉴权后继续。UNKNOWN 保留预约，DEADLINE 和 INCOMPLETE 通过 PAUSED 的 reason 表示。断开浏览器不取消任务。
+
+## 长期任务 Mission
+
+设置 `LOCAL_AGENT_MISSION_SCHEDULER_ENABLED=1` 并完成 0064 迁移后，在本人个人空间打开“长期任务”。开关默认关闭，关闭时不接受新建，仍可读取及撤销。每个启用进程一个调度循环，正常间隔 2 秒，每批最多 16 个，短租约 30 秒。数据库不可用时等待 5 秒。等待只保留数据库事实，不常驻模型、工具和 Run Slot。关闭全部调度进程会延迟唤醒和结算，期限和授权仍按数据库时间判定。
+
+1. 通过 `POST /api/ci/scenarios` 创建 stale_case_input。使用同一用户在个人空间发布 Native 固定图，两次串行 Agent 访问，目标依次为 FAIL、CASE，无分支、回边或审批。只支持 core_router 及其 task_evidence_line 只读能力。
+2. 在工作台选择版本、填写实例 ID、同意受限委托。API 根为 `/api/v1/spaces/{space_id}/missions`，创建需 request_id、instance_id、workflow_id、version、含时区的 deadline_at、grant_until 和 consent。最长 90 天。interval_seconds 默认 300，最短 5。默认 limits 为 3 个子任务、6 次模型、6 次工具、540 活跃秒、65536 输入 / 12288 输出 / 77824 总 Token、288 次检查、320 次唤醒、3 次重试和 288 次连续无进展检查。
+3. 原场景 executions 产生失败后，服务从首个匹配故障提取错误、用例及环境。诊断产物保存在原 Task 及 Run。通过原故障 actions 预览并由用户确认 REFRESH_CASE_INPUT 后，再执行 verifications。仅同故障、同用例、同环境及有效修复版本的可信 PASS 才能完成，普通 PASS 不关闭任务。
+4. 详情 last_sequence 用于 `/{id}/stream?after=N` 短连接补流，游标越界 409 后重新读取详情。历史可用 events 和 cycles 读取。pause、resume、cancel、revoke 需 expected_revision。撤销不支持恢复授权，需要新建。暂停使旧执行意图失效，继续仅重新检查可信事实，不重放已登记动作。取消或过期不证明外部执行已终止，结算未完成时按原 ID 对账，不强制释放 UNKNOWN。
+
+子任务通过原 Task 创建事务和 Supervisor 入场。父级按单轮最多 180 秒预约并限制子任务绝对期限，按预约到结算的访问时间向上取整保守扣账，最多扣除本轮预约。此数可能包含恢复等待，非供应商计费时间。不可用的 Token 用量按预约上界计。只允许个人空间当前 USER 主体，禁止自动修复、个人设备、动态代码和外部 Runtime。原 Stage8 Mission 路由保持独立。

@@ -165,8 +165,8 @@ async def task_detail(database, application, workflow, authorization, principal,
                     WorkflowTaskEventRow.task_id == task_id, WorkflowTaskEventRow.sequence <= row.revision
                 ).order_by(WorkflowTaskEventRow.sequence))
                 now = await session.scalar(select(func.clock_timestamp()))
-                task.update(status=row.status, reason=row.reason, can_approve=task["can_approve"] and row.owner_user_id == principal.user_id,
-                    can_resume=row.owner_user_id == principal.user_id and row.status in ("PENDING","RUNNING","PAUSED")
+                task.update(status=row.status, reason=row.reason, can_cancel=not data.get("mission_cycle") and task.get("can_cancel", False), can_approve=task["can_approve"] and row.owner_user_id == principal.user_id,
+                    can_resume=not data.get("mission_cycle") and row.owner_user_id == principal.user_id and row.status in ("PENDING","RUNNING","PAUSED")
                     and (not row.lease_until or now >= row.lease_until) and now < row.deadline and row.reason not in ("INCOMPLETE","NO_PROGRESS","BUDGET_EXHAUSTED","REPLAN_EXHAUSTED"),
                     loop=dict(mode=row.mode, revision=row.revision, digest=row.definition_digest, deadline=row.deadline,
                               goal=data["goal"], totals=data["totals"], pending=data.get("pending"),

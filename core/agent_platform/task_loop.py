@@ -26,79 +26,98 @@ from core.workspace.service import WorkspaceError, WorkspaceService
 async def launch(service, principal, space_id, payload):
     repo = service._repository
     await service._authz.require_current_human(principal)
-    request = str(payload.request_id)
-    source = payload.model_dump(mode="json")
-    fingerprint = digest(source)
-    published = payload.kind == "PUBLISHED_GRAPH"
     async with repo.database.transaction() as s:
-        await lock_run_scope(s, f"workflow-request:{principal.tenant_id}:{principal.user_id}:{request}")
-        await WorkspaceService.require_write_access_in_session(s, principal, space_id,
-                                                               manage=not published and bool(payload.graph))
-        row = await repo._find_request(s, principal, request)
-        if row:
-            if row.mode == "legacy" or row.space_id != space_id or row.checkpoint["request"] != fingerprint:
-                raise WorkspaceError("TASK_REQUEST_CONFLICT", 409, "请求身份冲突")
-        else:
-            key = str(uuid4())
-            definition = service._application.workspace_text_agent()
-            version = definition.agent_version
-            lookup = "task_evidence_line" in definition.allowed_tools
-            if published:
-                release = await s.get(WorkflowVersionRow, ("graph:"+str(payload.workflow_id), payload.version))
-                frozen = release.definition_snapshot if release else None
-                if (not frozen or digest(frozen) != payload.version or frozen.get("mode") != "graph"
-                        or frozen["tenant_id"] != principal.tenant_id or frozen["space_id"] != str(space_id)
-                        or frozen["agent_version"] != version or frozen["lookup"] != lookup):
-                    raise WorkspaceError("TASK_RELEASE_DENIED", 409, "发布版本不可用")
-                from core.workspace.contracts import EvidenceTask
-                payload = EvidenceTask.model_validate(dict(
-                    **{k: frozen["graph_release"][k] for k in ("kind","goal","targets","graph","limits")},
-                    request_id=request, source=payload.source))
-                source = payload.model_dump(mode="json")
-                if any(n.approval for n in payload.graph.nodes):
-                    await WorkspaceService.require_write_access_in_session(s, principal, space_id, manage=True)
-            catalog = {f"a{i}": target for i, target in enumerate(source.pop("targets"), 1)}
-            state = dict(request=fingerprint, catalog=catalog, agent_version=version, version=0, visit=0,
-                         lookup=lookup, remaining=dict(visits=12, runs=12, models=12, tools=12 if lookup else 0, replans=1, retries=1),
-                         completed={}, plans=[], queue=[], no_progress=0, **source)
-            now = await s.scalar(select(func.clock_timestamp()))
-            row = WorkflowRunRow(workflow_run_id=key, workflow_id="private:"+key, workflow_version="1",
-                definition_digest=digest(state), tenant_id=principal.tenant_id, owner_user_id=principal.user_id,
-                space_id=space_id, request_id=request, mode=payload.kind.lower(), checkpoint=state,
-                deadline=now+timedelta(minutes=10), status="PENDING", current_step=0, cancel_requested=False,
-                revision=0)
-            if not await current_catalog(s, row):
-                raise WorkspaceError("TASK_TARGET_DENIED", 409, "只允许当前空间已冻结的 Native 文本配置")
-            for target in catalog.values():
-                agent = await s.get(WorkspaceAgentRow, UUID(target["config_id"]))
-                target.update(role=agent.name, instructions=agent.instructions)
-            if row.mode == "graph":
-                aliases = list(catalog)
-                graph = payload.graph or FixedGraph.model_validate(dict(visits=len(aliases), nodes=[
-                    dict(key=k, kind="agent", agent=k, default=dict(target=next_key))
-                    for k, next_key in zip(aliases, aliases[1:]+["SUCCESS"])]))
-                definition = graph.model_dump()
-                state.update(graph=definition, cursor=graph.nodes[0].key, version=1, back_counts={},
-                             requires_manager=any(n.approval for n in graph.nodes),
-                             plans=[dict(version=1, reason="FIXED", definition=definition, source_digest=digest(definition))])
-                state["remaining"].update(visits=graph.visits, replans=0, retries=0)
-            state["remaining"].update({k: state["limits"][k] for k in TOKEN_KEYS})
-            state["totals"] = dict(state["remaining"])
-            row.definition_digest = digest(row.checkpoint)
-            if published:
-                row.workflow_id, row.workflow_version = release.workflow_id, release.workflow_version
-            else:
-                s.add(WorkflowVersionRow(workflow_id=row.workflow_id, workflow_version="1",
-                                         definition_digest=row.definition_digest))
-            await ObjectAuthorizationService.bind_new_in_transaction(s, principal, "WORKFLOW_RUN", key, space_id=space_id)
-            await s.flush()
-            s.add(row)
-            await s.flush()
-            append_event(s, row, "CREATED", request, dict(mode=row.mode, digest=row.definition_digest))
+        row = await create_task_in_transaction(s, service, principal, space_id, payload)
     if row.status in ("PENDING", "RUNNING") and row.workflow_run_id not in service._workers:
         await service._start(row.workflow_run_id, principal, task_loop=True)
     return dict(kind="WORKFLOW", workflow_run_id=row.workflow_run_id, space_id=space_id, status=row.status,
                 detail_url=f"/api/v1/workspace/tasks/WORKFLOW/{row.workflow_run_id}")
+
+
+async def create_task_in_transaction(s, service, principal, space_id, payload, *, cycle=None, deadline=None):
+    repo = service._repository
+    request = str(payload.request_id)
+    source = payload.model_dump(mode="json")
+    fingerprint = digest(source)
+    published = payload.kind == "PUBLISHED_GRAPH"
+    await lock_run_scope(s, f"workflow-request:{principal.tenant_id}:{principal.user_id}:{request}")
+    await WorkspaceService.require_write_access_in_session(s, principal, space_id,
+                                                           manage=not published and bool(payload.graph))
+    row = await repo._find_request(s, principal, request)
+    if row:
+        if (row.checkpoint or {}).get("mission_cycle") != (str(cycle.cycle_id) if cycle else None):
+            raise WorkspaceError("MISSION_TASK_BOUND", 409, "受托任务仅由长期任务调度")
+        if row.mode == "legacy" or row.space_id != space_id or row.checkpoint["request"] != fingerprint:
+            raise WorkspaceError("TASK_REQUEST_CONFLICT", 409, "请求身份冲突")
+    else:
+        key = str(uuid4())
+        definition = service._application.workspace_text_agent()
+        version = definition.agent_version
+        lookup = "task_evidence_line" in definition.allowed_tools
+        if published:
+            release = await s.get(WorkflowVersionRow, ("graph:"+str(payload.workflow_id), payload.version))
+            frozen = release.definition_snapshot if release else None
+            if (not frozen or digest(frozen) != payload.version or frozen.get("mode") != "graph"
+                    or frozen["tenant_id"] != principal.tenant_id or frozen["space_id"] != str(space_id)
+                    or frozen["agent_version"] != version or frozen["lookup"] != lookup):
+                raise WorkspaceError("TASK_RELEASE_DENIED", 409, "发布版本不可用")
+            from core.workspace.contracts import EvidenceTask
+            payload = EvidenceTask.model_validate(dict(
+                **{k: frozen["graph_release"][k] for k in ("kind","goal","targets","graph","limits")},
+                request_id=request, source=payload.source))
+            source = payload.model_dump(mode="json")
+            if any(n.approval for n in payload.graph.nodes):
+                await WorkspaceService.require_write_access_in_session(s, principal, space_id, manage=True)
+        catalog = {f"a{i}": target for i, target in enumerate(source.pop("targets"), 1)}
+        state = dict(request=fingerprint, catalog=catalog, agent_version=version, version=0, visit=0,
+                     lookup=lookup, remaining=dict(visits=12, runs=12, models=12, tools=12 if lookup else 0, replans=1, retries=1),
+                     completed={}, plans=[], queue=[], no_progress=0, **source)
+        now = await s.scalar(select(func.clock_timestamp()))
+        row = WorkflowRunRow(workflow_run_id=key, workflow_id="private:"+key, workflow_version="1",
+            definition_digest=digest(state), tenant_id=principal.tenant_id, owner_user_id=principal.user_id,
+            space_id=space_id, request_id=request, mode=payload.kind.lower(), checkpoint=state,
+            deadline=now+timedelta(minutes=10), status="PENDING", current_step=0, cancel_requested=False,
+            revision=0)
+        if not await current_catalog(s, row):
+            raise WorkspaceError("TASK_TARGET_DENIED", 409, "只允许当前空间已冻结的 Native 文本配置")
+        for target in catalog.values():
+            agent = await s.get(WorkspaceAgentRow, UUID(target["config_id"]))
+            target.update(role=agent.name, instructions=agent.instructions)
+        if row.mode == "graph":
+            aliases = list(catalog)
+            graph = payload.graph or FixedGraph.model_validate(dict(visits=len(aliases), nodes=[
+                dict(key=k, kind="agent", agent=k, default=dict(target=next_key))
+                for k, next_key in zip(aliases, aliases[1:]+["SUCCESS"])]))
+            definition = graph.model_dump()
+            state.update(graph=definition, cursor=graph.nodes[0].key, version=1, back_counts={},
+                         requires_manager=any(n.approval for n in graph.nodes),
+                         plans=[dict(version=1, reason="FIXED", definition=definition, source_digest=digest(definition))])
+            state["remaining"].update(visits=graph.visits, replans=0, retries=0)
+        if cycle:
+            if not published or not lookup or cycle.request_fingerprint != fingerprint:
+                raise WorkspaceError("MISSION_BINDING", 409, "委托与发布版本不匹配")
+            state["mission_cycle"] = str(cycle.cycle_id)
+            row.deadline = min(row.deadline, deadline, now+timedelta(seconds=cycle.budget_reservation["active_seconds"]))
+            for dimension in (*TOKEN_KEYS, "models", "tools", "runs"):
+                limit = cycle.budget_reservation.get(dimension, 2)
+                if dimension in TOKEN_KEYS:
+                    state["limits"][dimension] = min(state["limits"][dimension], limit)
+                else:
+                    state["remaining"][dimension] = limit
+        state["remaining"].update({k: state["limits"][k] for k in TOKEN_KEYS})
+        state["totals"] = dict(state["remaining"])
+        row.definition_digest = digest(row.checkpoint)
+        if published:
+            row.workflow_id, row.workflow_version = release.workflow_id, release.workflow_version
+        else:
+            s.add(WorkflowVersionRow(workflow_id=row.workflow_id, workflow_version="1",
+                                     definition_digest=row.definition_digest))
+        await ObjectAuthorizationService.bind_new_in_transaction(s, principal, "WORKFLOW_RUN", key, space_id=space_id)
+        await s.flush()
+        s.add(row)
+        await s.flush()
+        append_event(s, row, "CREATED", request, dict(mode=row.mode, digest=row.definition_digest))
+    return row
 
 
 def accept_plan(row, output):
@@ -424,6 +443,9 @@ async def drive(service, key, principal):
             require_owned(principal, row.owner_user_id)
             await WorkspaceService.require_write_access_in_session(s, principal, row.space_id)
             agent = service._application.workspace_text_agent()
+            if row.checkpoint.get("mission_cycle"):
+                from core.agent_platform.mission_execution import guard_child
+                await guard_child(s, row, principal)
             if (agent.agent_version != row.checkpoint["agent_version"]
                     or row.checkpoint.get("lookup") and "task_evidence_line" not in agent.allowed_tools
                     or not await current_catalog(s, row)):
@@ -503,7 +525,8 @@ async def drive(service, key, principal):
             row.lease_until = min(row.deadline, now+timedelta(seconds=110))
             revision = row.revision
             run_id = pending["run_id"]
-            token = f"task:{pending['intent']}:{fence}:{revision}:{pending['reserved']['tools']}"
+            marker = "mission:" if state.get("mission_cycle") else ""
+            token = f"task:{pending['intent']}:{fence}:{revision}:{marker}{pending['reserved']['tools']}"
             request = ExecutionRequest("core_router", text, run_id=run_id, session_id=run_id,
                 expected_agent_version=state["agent_version"], timeout_seconds=min(90, (row.deadline-now).total_seconds()))
         await service._authz.authorize(principal, "RUN", run_id, AuthorizationAction.PROCESS)
@@ -529,6 +552,8 @@ async def command(service, principal, space_id, key, action, payload):
         if not row or row.mode == "legacy" or row.space_id != space_id:
             raise WorkspaceError("TASK_NOT_FOUND", 404, "任务不可见")
         require_owned(principal, row.owner_user_id)
+        if row.checkpoint.get("mission_cycle"):
+            raise WorkspaceError("MISSION_TASK_BOUND", 409, "请通过长期任务管理")
         pending = row.checkpoint.get("pending")
         if pending:
             await lock_run_scope(s, pending["run_id"])
@@ -639,7 +664,14 @@ async def reconcile_tasks(db):
                 else:
                     row.status, row.reason, row.lease_until = "RUNNING", None, None
                     if status != "UNSENT":
-                        if await current_catalog(s, row):
+                        valid = await current_catalog(s, row)
+                        if valid and row.checkpoint.get("mission_cycle"):
+                            from core.agent_platform.mission_execution import guard_child
+                            try:
+                                await guard_child(s, row)
+                            except WorkspaceError:
+                                valid = False
+                        if valid:
                             await finish_step(s, row, pending, status, output)
                         else:
                             await collect(s, row, pending, status, output)
@@ -649,3 +681,16 @@ async def reconcile_tasks(db):
             row.lease_owner = None
             if prior != (row.status, row.reason) or row.revision != rev:
                 append_event(s, row, "RECONCILED", str(uuid4()), dict(status=row.status, reason=row.reason))
+
+
+async def control_mission_child(s, task, now, *, stop):
+    """调用方已按原 Run → 父任务 → Checkpoint 顺序锁定。"""
+    if not task.checkpoint.get("mission_cycle"):
+        raise ValueError("MISSION_BINDING_REQUIRED")
+    if stop:
+        task.cancel_requested = True
+        await stop_task(s, task, task.checkpoint.get("pending"), now)
+        append_event(s, task, "MISSION_STOP", str(uuid4()), dict(reason=task.reason))
+    elif task.status == "PAUSED" and task.reason == "LOGIN_REQUIRED":
+        task.status, task.reason = "PENDING", None
+        append_event(s, task, "MISSION_RESUME", str(uuid4()), {})

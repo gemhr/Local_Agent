@@ -26,6 +26,8 @@ class EvidenceLineTool(ToolAdapter):
 
     def invoke_once(self, invocation, context):
         context.raise_if_cancelled()
+        if guard := getattr(context.run_context, "mission_guard", None):
+            context.event_emitter.parent.submit_coroutine_from_worker(guard())
         data = getattr(context.run_context, "task_evidence", None)
         if not data or invocation.arguments:
             raise ToolAdapterInvocationError(category=ToolErrorCategory.PERMISSION_DENIED,

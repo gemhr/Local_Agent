@@ -10,6 +10,7 @@ from functools import partial
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from core.agent_platform.application import AgentApplicationError, ExecutionRequest
 from core.agent_platform import workflow_artifacts as artifacts
@@ -23,6 +24,7 @@ from core.chat_service import ChatRuntimeTransportError
 from core.ci_simulation import tlv_input
 from core.incidents.contracts import CIError
 from core.incidents.models import InvestigationRow
+from core.persistence.errors import DatabaseErrorCode, PersistenceError, classify_exception
 from core.persistence.models import ExternalRunRow
 from core.persistence.repositories.workflows import TERMINAL
 from core.persistence.repositories.workflow_approvals import WorkflowApprovalError
@@ -62,18 +64,42 @@ class WorkflowService:
         self._recovery = None
 
     def start_recovery(self):
-        if self._recovery is None:
-            self._recovery = asyncio.create_task(self._scan(), name="workflow-recovery")
+        if self._closed or (self._recovery is not None and not self._recovery.done()):
+            return
+        self._recovery = asyncio.create_task(self._scan(), name="workflow-recovery")
+        self._recovery.add_done_callback(self._scan_finished)
+
+    @staticmethod
+    def _scan_finished(task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            code = error.error_code.value if isinstance(error, PersistenceError) else type(error).__name__
+            logger.error("任务恢复扫描已停止 %s", code, extra={"recovery_state": "stopped", "error_code": code})
 
     async def _scan(self):
-        from sqlalchemy.exc import SQLAlchemyError
         from core.agent_platform.task_loop import reconcile_tasks
+
+        # 下一轮重新读取持久事实，不对失败事务或原操作直接重试。
+        transient = {
+            DatabaseErrorCode.DATABASE_UNAVAILABLE, DatabaseErrorCode.DATABASE_POOL_EXHAUSTED,
+            DatabaseErrorCode.DATABASE_LOCK_TIMEOUT, DatabaseErrorCode.DATABASE_STATEMENT_TIMEOUT,
+            DatabaseErrorCode.DATABASE_IDLE_TRANSACTION_TIMEOUT, DatabaseErrorCode.DATABASE_SERIALIZATION_FAILURE,
+        }
+        delay = 5
         while not self._closed:
             try:
                 await reconcile_tasks(self._repository.database)
-            except SQLAlchemyError:
-                logger.warning("任务恢复扫描数据库不可用")
-            await asyncio.sleep(15)
+            except (PersistenceError, SQLAlchemyError, ConnectionError, TimeoutError) as error:
+                code = error.error_code if isinstance(error, PersistenceError) else classify_exception(error)
+                if code not in transient:
+                    raise
+                logger.warning("任务恢复扫描暂缓 %s，%s 秒后重查", code.value, delay,
+                               extra={"recovery_state": "backoff", "error_code": code.value,
+                                      "retry_seconds": delay})
+                await asyncio.sleep(delay)
+                delay = min(15, delay * 2)
+            else:
+                delay = 5
+                await asyncio.sleep(15)
 
     def _admitting(self):
         return not self._closed and self._admission_gate.accepts_new_runs

@@ -305,7 +305,7 @@ class ObjectOwnershipRow(PersistenceBase):
         ForeignKeyConstraint(("space_id", "tenant_id"), ("spaces.id", "spaces.tenant_id"),
                              name="fk_object_ownership_space_tenant"),
         CheckConstraint(
-            "object_type IN ('RUN', 'CONVERSATION', 'MISSION', 'REVIEW', 'TEST_PLAN', 'ARTIFACT', 'GENERATED_CASE_ARTIFACT', 'EXTERNAL_EXECUTION_JOB', 'APPROVAL', 'TICKET_CONTINUATION', 'EVALUATION_JOB', 'WORKFLOW_RUN')",
+            "object_type IN ('RUN', 'CONVERSATION', 'MISSION', 'REVIEW', 'TEST_PLAN', 'ARTIFACT', 'GENERATED_CASE_ARTIFACT', 'EXTERNAL_EXECUTION_JOB', 'APPROVAL', 'TICKET_CONTINUATION', 'EVALUATION_JOB', 'WORKFLOW_RUN', 'WORKSPACE_MISSION')",
             name="ck_object_ownership_type",
         ),
         ForeignKeyConstraint(
@@ -1992,6 +1992,11 @@ class RuntimeAgentEvaluationReceiptRow(PersistenceBase):
 
 
 CANONICAL_TABLES = (
+    "workspace_mission_events",
+    "workspace_mission_cycles",
+    "mission_business_events",
+    "workspace_mission_grants",
+    "workspace_missions",
     "personal_runtime_deliveries",
     "personal_runtime_operations",
     "personal_runtime_devices",
@@ -2121,3 +2126,142 @@ __all__ = [
     "Stage8CIRunRow",
     "Stage8CIAnalysisRow",
 ]
+
+
+class WorkspaceMissionRow(PersistenceBase):
+    __tablename__ = "workspace_missions"
+    mission_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    space_id: Mapped[UUID] = mapped_column(Uuid)
+    owner_user_id: Mapped[UUID] = mapped_column(Uuid)
+    creator_user_id: Mapped[UUID] = mapped_column(Uuid)
+    request_id: Mapped[UUID] = mapped_column(Uuid)
+    lease_token: Mapped[UUID | None] = mapped_column(Uuid)
+    tenant_id: Mapped[str] = mapped_column(Text)
+    request_fingerprint: Mapped[str] = mapped_column(Text)
+    definition_digest: Mapped[str] = mapped_column(Text)
+    mission_kind: Mapped[str] = mapped_column(Text)
+    subject_type: Mapped[str] = mapped_column(Text)
+    subject_id: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text)
+    reason_code: Mapped[str | None] = mapped_column(Text)
+    lease_owner: Mapped[str | None] = mapped_column(Text)
+    revision: Mapped[int] = mapped_column(BigInteger)
+    definition_version: Mapped[int] = mapped_column(BigInteger)
+    current_cycle_no: Mapped[int] = mapped_column(BigInteger)
+    control_epoch: Mapped[int] = mapped_column(BigInteger)
+    fence: Mapped[int] = mapped_column(BigInteger)
+    definition_json: Mapped[dict] = mapped_column(JSONB)
+    wait_spec: Mapped[dict] = mapped_column(JSONB)
+    limits: Mapped[dict] = mapped_column(JSONB)
+    reserved: Mapped[dict] = mapped_column(JSONB)
+    spent: Mapped[dict] = mapped_column(JSONB)
+    facts: Mapped[dict] = mapped_column(JSONB)
+    deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    next_check_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "creator_user_id", "request_id"),
+        CheckConstraint("creator_user_id = owner_user_id AND revision >= 0 AND fence >= 0"),
+        CheckConstraint("status IN ('READY','WAITING','RUNNING','PAUSED','BLOCKED','COMPLETED','CANCELLED','EXPIRED','FAILED')"),
+        Index("ix_mission_due", "status", "next_check_at", "lease_until"),
+        Index("ix_mission_deadline", "deadline_at"),
+        Index("ix_mission_subject", "tenant_id", "subject_type", "subject_id"),
+        *(CheckConstraint(
+            f"coalesce((reserved->>'{k}')::bigint >= 0 AND (spent->>'{k}')::bigint >= 0 AND "
+            f"(reserved->>'{k}')::bigint + (spent->>'{k}')::bigint <= (limits->>'{k}')::bigint, false)",
+            name="ck_mission_limit_" + k)
+          for k in ('children', 'models', 'tools', 'input_tokens', 'output_tokens', 'total_tokens', 'active_seconds', 'checks', 'wakes', 'retries', 'no_progress')),
+    )
+
+
+class WorkspaceMissionGrantRow(PersistenceBase):
+    __tablename__ = "workspace_mission_grants"
+    mission_id: Mapped[UUID] = mapped_column(ForeignKey("workspace_missions.mission_id"), primary_key=True)
+    owner_user_id: Mapped[UUID] = mapped_column(Uuid)
+    space_id: Mapped[UUID] = mapped_column(Uuid)
+    version: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(Text)
+    definition_digest: Mapped[str] = mapped_column(Text)
+    scope: Mapped[dict] = mapped_column(JSONB)
+    valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        Index("uq_mission_live_grant", "mission_id", unique=True, postgresql_where=text("revoked_at IS NULL")),
+    )
+
+
+class MissionBusinessEventRow(PersistenceBase):
+    __tablename__ = "mission_business_events"
+    event_pk: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text)
+    source_event_id: Mapped[str] = mapped_column(Text)
+    event_type: Mapped[str] = mapped_column(Text)
+    subject_type: Mapped[str] = mapped_column(Text)
+    subject_id: Mapped[str] = mapped_column(Text)
+    source_version: Mapped[str] = mapped_column(Text)
+    payload_digest: Mapped[str] = mapped_column(Text)
+    evidence_ref: Mapped[dict] = mapped_column(JSONB)
+    safe_summary: Mapped[dict] = mapped_column(JSONB)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "source", "source_event_id"),
+        Index("ix_mission_inbox_scope", "tenant_id", "subject_type", "subject_id", "received_at"),
+    )
+
+
+class WorkspaceMissionCycleRow(PersistenceBase):
+    __tablename__ = "workspace_mission_cycles"
+    cycle_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    mission_id: Mapped[UUID] = mapped_column(ForeignKey("workspace_missions.mission_id"))
+    request_id: Mapped[UUID] = mapped_column(Uuid)
+    cycle_no: Mapped[int] = mapped_column(BigInteger)
+    grant_version: Mapped[int] = mapped_column(BigInteger)
+    control_epoch: Mapped[int] = mapped_column(BigInteger)
+    wake_key: Mapped[str] = mapped_column(Text)
+    action_key: Mapped[str] = mapped_column(Text)
+    action_kind: Mapped[str] = mapped_column(Text)
+    intent_status: Mapped[str] = mapped_column(Text)
+    request_fingerprint: Mapped[str] = mapped_column(Text)
+    child_task_id: Mapped[str | None] = mapped_column(ForeignKey("workflow_runs.workflow_run_id"))
+    child_kind: Mapped[str] = mapped_column(Text)
+    settlement_status: Mapped[str] = mapped_column(Text)
+    budget_reservation: Mapped[dict] = mapped_column(JSONB)
+    result_ref: Mapped[dict | None] = mapped_column(JSONB)
+    evidence_ref: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        UniqueConstraint("mission_id", "cycle_no"),
+        UniqueConstraint("mission_id", "action_key"),
+        UniqueConstraint("child_task_id"),
+        UniqueConstraint("request_id"),
+        CheckConstraint("settlement_status IN ('RESERVED','SETTLED')"),
+        Index("uq_mission_open_cycle", "mission_id", unique=True, postgresql_where=text("settlement_status='RESERVED'")),
+    )
+
+
+class WorkspaceMissionEventRow(PersistenceBase):
+    __tablename__ = "workspace_mission_events"
+    mission_id: Mapped[UUID] = mapped_column(ForeignKey("workspace_missions.mission_id"), primary_key=True)
+    source_event_pk: Mapped[UUID | None] = mapped_column(ForeignKey("mission_business_events.event_pk"))
+    cycle_id: Mapped[UUID | None] = mapped_column(ForeignKey("workspace_mission_cycles.cycle_id"))
+    sequence: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    transition_id: Mapped[str] = mapped_column(Text)
+    event_kind: Mapped[str] = mapped_column(Text)
+    from_status: Mapped[str | None] = mapped_column(Text)
+    to_status: Mapped[str] = mapped_column(Text)
+    reason_code: Mapped[str | None] = mapped_column(Text)
+    actor_kind: Mapped[str] = mapped_column(Text)
+    actor_ref: Mapped[str] = mapped_column(Text)
+    safe_summary: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+    __table_args__ = (
+        UniqueConstraint("mission_id", "transition_id"),
+        UniqueConstraint("mission_id", "source_event_pk"),
+    )

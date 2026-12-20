@@ -119,13 +119,32 @@ async def accept_native(session, task_id, run_id, request):
     from core.runtime.execution_aggregate import canonical_payload_digest
     from core.persistence.repositories.spaces import SpaceRepository
 
+    # Run advisory lock 已由调用方持有。按 Mission → Checkpoint 串行化接纳和控制命令。
+    delegated = ":mission:" in (request.workflow_dispatch_token or "")
+    if delegated:
+        from core.persistence.models import WorkspaceMissionRow, WorkspaceMissionCycleRow
+        parent = await session.scalar(select(WorkspaceMissionRow).join(WorkspaceMissionCycleRow).where(
+            WorkspaceMissionCycleRow.child_task_id == task_id).with_for_update(of=WorkspaceMissionRow))
+        if not parent:
+            return False
     row = await session.get(WorkflowRunRow, task_id, with_for_update=True)
     pending = row.checkpoint.get("pending")
     access = request.memory_access_context
     if not pending or any(pending["reserved"].get(k) != v for k, v in token_envelope(request.input).items()):
         return False
+    if bool(row.checkpoint.get("mission_cycle")) != delegated:
+        return False
+    marker = ""
+    if delegated:
+        from core.agent_platform.mission_execution import guard_child
+        from core.workspace.service import WorkspaceError
+        try:
+            await guard_child(session, row)
+        except WorkspaceError:
+            return False
+        marker = "mission:"
     if (pending["run_id"] != run_id or row.cancel_requested or row.status != "RUNNING"
-            or request.workflow_dispatch_token != f"task:{pending['intent']}:{row.fence}:{row.revision}:{pending['reserved']['tools']}"
+            or request.workflow_dispatch_token != f"task:{pending['intent']}:{row.fence}:{row.revision}:{marker}{pending['reserved']['tools']}"
             or request.run_id != run_id or request.agent_id != "core_router"
             or request.agent_version != row.checkpoint["agent_version"]
             or canonical_payload_digest(request.input) != pending["inputs_digest"]

@@ -1222,6 +1222,9 @@ class CoordinatedRuntimeFactory:
             if workflow_dispatch_token and workflow_dispatch_token.startswith("task:"):
                 import json
                 run_context.task_intent = workflow_dispatch_token.split(":")[1]
+                if ":mission:" in workflow_dispatch_token:
+                    from core.agent_platform.mission_execution import operation_guard
+                    run_context.mission_guard = operation_guard(durable_control.database, run_context.run_id)
                 run_context.task_evidence = json.loads(query) if tool_limit else None
             repository = self._execution_repository or getattr(
                 self._services, "execution_repository", None

@@ -181,6 +181,15 @@ export class WorkspaceApi {
     return this.request<T>(path, { signal })
   }
 
+  missionPost<T>(path: string, body: object) {
+    return this.request<T>(path, {method: 'POST', body: JSON.stringify(body)})
+  }
+
+  async missionEvents(path: string, after: number, signal: AbortSignal) {
+    const response = await this.response(`${path}/stream?after=${after}`, {signal})
+    return (await response.text()).trim()
+  }
+
   taskAction(path: string, signal: AbortSignal, body?: object) {
     return this.request<unknown>(path, { method: 'POST', signal, body: body && JSON.stringify(body) })
   }
