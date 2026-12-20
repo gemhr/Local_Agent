@@ -660,6 +660,13 @@ class WorkflowVersionRow(PersistenceBase):
 
 class WorkflowRunRow(PersistenceBase):
     __tablename__ = "workflow_runs"
+    mode: Mapped[str] = mapped_column(String(12), server_default="legacy")
+    checkpoint: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    deadline: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_owner: Mapped[str | None] = mapped_column(String(64))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    fence: Mapped[int] = mapped_column(BigInteger, server_default="0")
+    revision: Mapped[int] = mapped_column(BigInteger, server_default="0")
     workflow_run_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     workflow_id: Mapped[str] = mapped_column(String(64), nullable=False)
     workflow_version: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -683,12 +690,28 @@ class WorkflowRunRow(PersistenceBase):
         ForeignKeyConstraint(("space_id", "tenant_id"), ("spaces.id", "spaces.tenant_id"),
                              name="fk_workflow_runs_space_tenant"),
         ForeignKeyConstraint(("workflow_id", "workflow_version"), ("workflow_versions.workflow_id", "workflow_versions.workflow_version")),
+        CheckConstraint("(mode='legacy' AND checkpoint IS NULL) OR "
+                        "(mode IN ('graph','dynamic') AND jsonb_typeof(checkpoint) IS NOT DISTINCT FROM 'object' "
+                        "AND deadline IS NOT NULL)", name="ck_workflow_mode"),
         UniqueConstraint("tenant_id", "owner_user_id", "request_id", name="uq_workflow_runs_request"),
         CheckConstraint("status IN ('PENDING', 'RUNNING', 'PAUSED', 'CANCELLING', 'SUCCEEDED', 'FAILED', 'CANCELLED', "
                         "'WAITING_APPROVAL', 'REJECTED')", name="ck_workflow_runs_status"),
         CheckConstraint("current_step BETWEEN 0 AND CASE WHEN repair_baseline IS NULL THEN 1 ELSE 2 END",
                         name="ck_workflow_runs_current_step"),
     )
+
+
+class WorkflowTaskEventRow(PersistenceBase):
+    __tablename__ = "workflow_task_events"
+    __table_args__ = (UniqueConstraint("task_id", "transition"),)
+
+    task_id: Mapped[str] = mapped_column(ForeignKey("workflow_runs.workflow_run_id"), primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    transition: Mapped[str] = mapped_column(String(96))
+    kind: Mapped[str] = mapped_column(String(32))
+    facts: Mapped[dict] = mapped_column(JSONB)
+    platform_run_id: Mapped[str | None] = mapped_column(String(36), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 
 
 class WorkspaceAgentRow(PersistenceBase):
@@ -2022,6 +2045,7 @@ CANONICAL_TABLES = (
     "external_runtime_runs",
     "workflow_step_runs",
     "workflow_approvals",
+    "workflow_task_events",
     "workflow_runs",
     "workflow_versions",
     "tool_resolution_snapshots",

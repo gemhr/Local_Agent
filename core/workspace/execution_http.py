@@ -1,11 +1,13 @@
 """Workspace 配置、版本发布和任务提交的 v1 HTTP 路由。"""
 
 from uuid import UUID
+from typing import Literal
 
 from fastapi import APIRouter, Request, Response
 
 from core.workspace.contracts import AgentConfig, AgentTask, AgentUpdate, TaskLaunch, WorkflowCopy, WorkflowEdit, WorkflowPublish
-from core.workspace.contracts import RuntimeBind, RuntimeEdit
+from core.workspace.contracts import RuntimeBind, RuntimeEdit, EvidenceTask, TaskCommand
+from core.workspace.contracts import GraphPublication, PublishedGraphTask
 from core.workspace.http import Actor
 from mcp.workspace import WorkspaceMcpBinding
 
@@ -128,8 +130,31 @@ async def publish_workflow(space_id: UUID, workflow_id: str, payload: WorkflowPu
     return await request.app.state.workspace_configuration.publish(principal, space_id, workflow_id, payload.expected_revision)
 
 
+@router.post("/workflow-graphs/publish", status_code=201)
+async def publish_graph(space_id: UUID, payload: GraphPublication, principal: Actor, request: Request):
+    return await request.app.state.workspace_configuration.publish_graph(principal, space_id, payload)
+
+
+@router.get("/workflow-graphs")
+async def published_graphs(space_id: UUID, principal: Actor, request: Request):
+    return await request.app.state.workspace_configuration.published_graphs(principal, space_id)
+
+
 @router.post("/tasks", status_code=202)
 async def create_task(space_id: UUID, payload: TaskLaunch, principal: Actor, request: Request):
+    if isinstance(payload, (EvidenceTask, PublishedGraphTask)):
+        if request.app.state.workspace_tasks.workflow is None:
+            from core.workspace.service import WorkspaceError
+            raise WorkspaceError("RUNTIME_NOT_READY", 503, "当前环境未启用 Workflow")
+        from core.agent_platform.task_loop import launch
+        return await launch(request.app.state.workspace_tasks.workflow, principal, space_id, payload)
     if isinstance(payload, AgentTask):
         return await request.app.state.workspace_tasks.launch_agent(principal, space_id, payload)
     return await request.app.state.workspace_tasks.launch_workflow(principal, space_id, payload)
+
+
+@router.post("/task-loops/{key}/{action}")
+async def task_command(space_id: UUID, key: UUID, action: Literal["resume", "cancel", "approve", "reject"],
+                       payload: TaskCommand, principal: Actor, request: Request):
+    from core.agent_platform.task_loop import command
+    return await command(request.app.state.workspace_tasks.workflow, principal, space_id, str(key), action, payload)

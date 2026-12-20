@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 
 from core.persistence.repositories.execution import DurableExecutionRepository
+from core.persistence.repositories.memory_lifecycle import MemoryLifecycleRepository
 from core.runtime.execution_aggregate import ExecutionRootInput, ModelAttemptState, canonical_payload_digest
 from core.runtime.planning import TaskCapabilityRequirements, create_single_step_plan
 from core.runtime.run_control import DurableRunControlService, OwnershipLost
@@ -16,6 +17,7 @@ async def _setup(database):
     repository = DurableExecutionRepository(database, control)
     run_id = f"loop-{uuid4().hex}"
     lease = await control.claim(run_id, "first")
+    await MemoryLifecycleRepository(database).bind_run(lease, None, [], [])
     root = ExecutionRootInput(
         run_id=run_id, resume_input={"agent_loop": {
             "context_seed": {"messages": [{"role": "user", "content": "synthetic"}]},

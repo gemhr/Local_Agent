@@ -324,7 +324,8 @@ class ParallelExecutor:
                         except Exception as exc:
                             code = (
                                 self._driver_failure_code(plan, claim, exc)
-                                if effective_completion_owner is not None
+                                if effective_completion_owner is not None or (
+                                    isinstance(exc, ModelSelectionError) and "task_token_bound" in exc.missing_capabilities)
                                 else "STEP_EXECUTION_FAILED"
                             )
                             outcomes[claim.step_id] = self._terminal(state, claim, StepStatus.FAILED, error_code=code, error_message="步骤业务执行失败")
@@ -444,7 +445,8 @@ class ParallelExecutor:
             except Exception as exc:
                 code = (
                     self._driver_failure_code(plan, claim, exc)
-                    if effective_completion_owner is not None
+                    if effective_completion_owner is not None or (
+                        isinstance(exc, ModelSelectionError) and "task_token_bound" in exc.missing_capabilities)
                     else "STEP_EXECUTION_FAILED"
                 )
                 outcomes[claim.step_id] = self._terminal(state, claim, StepStatus.FAILED, error_code=code, error_message="步骤业务执行失败")

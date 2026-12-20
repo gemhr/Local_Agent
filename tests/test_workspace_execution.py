@@ -410,6 +410,7 @@ async def test_workspace_agent_configuration_drives_native_and_retry_reuses_run(
             assert "workspace-configuration-original" in repr(model.requests)
             assert "workspace-task-input" in repr(model.requests)
             assert "workspace-configuration-edited" not in repr(model.requests)
+            assert len(model.requests) == 1
             async with clean_database.session() as session:
                 submission = await session.get(WorkspaceAgentSubmissionRow, run_id)
                 ownership = await session.get(ObjectOwnershipRow, ("RUN", run_id))
@@ -607,3 +608,179 @@ async def test_ci_artifact_instance_purpose_and_published_approval_resume(clean_
         await service.close()
         await restarted.close()
         await adapter.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["review", "approval", "straight", "conflict", "alternate", "no_progress",
+                                  "input_limit", "output_limit", "partial", "back", "missing", "unbounded", "shared"])
+async def test_evidence_task_replan_or_approved_graph(clean_database, tmp_path, monkeypatch, case):
+    from core.agent_platform.workflow import WorkflowService
+    from core.persistence.models import WorkflowRunRow
+    from core.persistence.repositories.workflows import WorkflowRepository
+
+    def plan(aliases):
+        return json.dumps({"steps": [dict(key=k, agent=k, evidence=k, acceptance=k, goal="核对", depends=[])
+                                     for k in aliases]})
+
+    names = ("ERROR", "PASS")
+    source = "ERROR disk\nPASS retry"
+    first = plan(["a1", "a2"])
+    responses = [first, "ERROR disk", "PASS retry"]
+    limits = {}
+    reason = None
+    if case == "shared":
+        responses = ["{}", first.replace('"agent": "a2"', '"agent": "a1"'), "ERROR disk", "PASS retry"]
+    elif case == "review":
+        source = "ERROR disk\nERROR timeout\nPASS retry"
+        responses.insert(2, plan(["a2"]))
+    elif case == "conflict":
+        names += ("INFO", "REVISED")
+        source = "ERROR disk\nERROR REVISED\nPASS retry\nINFO data"
+        responses = [plan(["a1","a2","a3","a4"]), "ERROR disk", "PASS retry", "INFO data",
+                     "ERROR REVISED", first, "ERROR REVISED", "PASS retry"]
+    elif case in ("alternate", "no_progress"):
+        limits = dict(no_progress=2)
+        responses = [first, "ERROR disk", "wrong", plan(["a2"])]
+        if case == "no_progress":
+            responses.append("wrong")
+            reason = "NO_PROGRESS"
+        else:
+            responses.append("PASS retry")
+    elif case == "missing":
+        source = "ERROR disk"
+        reason = "INCOMPLETE"
+    elif case in ("input_limit", "output_limit", "partial"):
+        limits = {"input_limit": dict(input_tokens=3000), "output_limit": dict(output_tokens=2047),
+                  "partial": dict(output_tokens=4096)}[case]
+        if case == "input_limit":
+            source += "材"*3000
+        responses = responses[:2] if case == "partial" else []
+        reason = "BUDGET_EXHAUSTED"
+    elif case == "unbounded":
+        responses, reason = [], "TOKEN_BOUND_UNAVAILABLE"
+    elif case == "approval":
+        responses = responses[1:]
+    elif case == "back":
+        responses, reason, limits = ["ERROR disk"]*3, "NO_PROGRESS", dict(no_progress=2)
+    app, _, factory, model, _ = await _native_application(clean_database, tmp_path, [
+        ModelAdapterResponse(t, finish_reason="stop", tool_call_count=0) for t in responses])
+    from dataclasses import replace
+    if case != "unbounded":
+        factory._router.model_profiles = tuple(replace(p, request_counting_mode="BOUNDED_ESTIMATE",
+            request_counting_version="utf8-byte-upper-bound.v1", request_framing_bound=64,
+            request_message_framing_bound=16, output_accounting_contract="bounded-visible-output.v1")
+            for p in factory._router.model_profiles)
+    authz = AuthorizationService(clean_database)
+    supervisor = server.RunExecutionSupervisor()
+    services = factory.services
+    workflow = WorkflowService(WorkflowRepository(clean_database), {}, app, authz, supervisor,
+                               services.run_registry, services.admission_gate)
+    mount(monkeypatch, clean_database, authz, app, supervisor, services.admission_gate, workflow)
+    owner = _principal(await _create_user(clean_database, ("USER",)), "USER")
+    space = (await WorkspaceService(clean_database).create_team(owner, "CI")).space
+    client, headers = _http(clean_database, authz, workflow, monkeypatch)
+    path = f"/api/v1/spaces/{space.id}"
+    try:
+        async with client:
+            targets = []
+            for name in names:
+                result = await client.post(path+"/agents", headers=headers(owner), json=dict(
+                    name=name, base_agent_id="core_router", base_agent_version="builtin-1", instructions=name))
+                targets.append(dict(config_id=result.json()["id"], revision=1, contains=name))
+            if case == "shared":
+                targets[1].update(config_id=targets[0]["config_id"], after="a1")
+            if case == "conflict":
+                targets[1]["after"] = "a1"
+            payload = dict(kind="DYNAMIC", goal="核验", source=source, targets=targets,
+                           limits=limits, request_id=str(uuid4()))
+            if case == "shared":
+                for forbidden in ({"sandbox": True}, {"personal_runtime": "device"}):
+                    rejected = await client.post(path+"/tasks", headers=headers(owner), json={**payload, **forbidden})
+                    assert rejected.status_code == 422 and not model.requests
+            if case == "input_limit":
+                payload.update(kind="GRAPH")
+            if case == "back":
+                payload.update(kind="GRAPH", graph=dict(visits=6, nodes=[
+                    dict(key="one", kind="agent", agent="a1", fact="a1", default=dict(target="two"),
+                         cases=[dict(value=1, edge=dict(target="one", back_limit=4))]),
+                    dict(key="two", kind="agent", agent="a2", default=dict(target="SUCCESS"))]))
+            if case == "approval":
+                payload.update(kind="GRAPH", graph=dict(visits=3, nodes=[
+                    dict(key="check", kind="verify", fact="a1", default=dict(target="INCOMPLETE"),
+                         cases=[dict(value=1, edge=dict(target="first"))]),
+                    dict(key="first", kind="agent", agent="a1", approval=True, default=dict(target="last")),
+                    dict(key="last", kind="agent", agent="a2", default=dict(target="SUCCESS"))]))
+                publish = dict(kind="GRAPH", name="CI", workflow_id=str(uuid4()), goal=payload["goal"],
+                               graph=payload["graph"], targets=targets)
+                release = await client.post(path+"/workflow-graphs/publish", headers=headers(owner), json=publish)
+                assert release.status_code == 201, release.text
+                assert (await client.get(path+"/workflow-graphs", headers=headers(owner))).json() == [release.json()]
+                payload = dict(kind="PUBLISHED_GRAPH", workflow_id=publish["workflow_id"],
+                               version=release.json()["version"], source=payload["source"], request_id=payload["request_id"])
+            response = await client.post(path+"/tasks", headers=headers(owner), json=payload)
+            assert response.status_code == 202, response.text
+            key = response.json()["workflow_run_id"]
+            await asyncio.wait_for(workflow._workers[key], 15)
+            if case == "approval":
+                waiting = (await client.get(response.json()["detail_url"], headers=headers(owner))).json()
+                assert waiting["status"] == "WAITING_APPROVAL" and not model.requests
+                command = {k: waiting["loop"][k] for k in ("visit","revision","digest","binding")}
+                command.update(request_id=str(uuid4()))
+                approve = path+f"/task-loops/{key}/approve"
+                assert (await client.post(approve, headers=headers(owner), json=command)).status_code == 200
+                await asyncio.wait_for(workflow._workers[key], 15)
+                assert (await client.post(approve, headers=headers(owner), json=command)).status_code == 200
+            async with clean_database.session() as s:
+                row = await s.get(WorkflowRunRow, key)
+                state = row.checkpoint
+                assert row.reason == reason, (row.status, row.reason, state["visit"])
+                assert row.status == ("FAILED" if case == "unbounded" else "PAUSED" if reason else "SUCCEEDED")
+                assert not state.get("pending")
+                if case == "review":
+                    assert state["plans"][1]["retained"]["a1"] == state["completed"]["a1"]
+                    assert state["completed"]["a2"]["reviewed_positions"] == [0, 1]
+                if case == "conflict":
+                    change = state["plans"][1]
+                    assert set(change["invalidated"]) == {"a1", "a2"}
+                    assert set(change["retained"]) == {"a3", "a4"}
+                    assert state["completed"]["a1"]["line"] == 1
+                if case == "shared":
+                    assert state["remaining"]["retries"] == 0
+                    assert state["plans"][0]["reviews"][0]["after"] == "a1"
+                    assert state["completed"]["a2"]["step"]["agent"] == "a1"
+                if case == "straight":
+                    assert state["version"] == 1 and state["remaining"]["replans"] == 1
+                if case in ("alternate","no_progress"):
+                    assert state["plans"][1]["reason"] == "ALTERNATE_SOURCE"
+                if reason == "NO_PROGRESS":
+                    assert state["no_progress"] == 2
+                if case in ("partial","missing","no_progress","back"):
+                    assert set(state["completed"]) == {"a1"}
+            assert len(model.requests) == len(responses)
+            detail = await client.get(response.json()["detail_url"], headers=headers(owner))
+            loop = detail.json()["loop"]
+            assert loop["goal"] == "核验"
+            settled = [e["settlement"] for e in loop["events"] if e["settlement"]]
+            for dimension in ("input_tokens", "output_tokens", "total_tokens"):
+                assert loop["totals"][dimension] - loop["remaining"][dimension] == sum(
+                    event["usage"][dimension] for event in settled)
+            if reason is None:
+                assert len(loop["completed"]) == len(names)
+            stream = response.json()["detail_url"] + "/events"
+            replay = await client.get(stream, params={"after_cursor": loop["revision"]-1}, headers=headers(owner))
+            assert replay.text.count("id: ") == 1
+            if case == "straight":
+                reader = _principal(await _create_user(clean_database, ("USER",), tenant_id=owner.tenant_id),
+                                    "USER", tenant_id=owner.tenant_id)
+                spaces = WorkspaceService(clean_database)
+                await spaces.put_member(owner, space.id, reader.user_id, "MEMBER")
+                assert (await client.get(stream, headers=headers(reader))).status_code == 200
+                await spaces.remove_member(owner, space.id, reader.user_id)
+                assert (await client.get(stream, headers=headers(reader))).status_code in (403, 404)
+            assert (await client.get(stream, params={"after_cursor": 999}, headers=headers(owner))).status_code == 409
+            assert (await client.get("/api/v1/workflow-runs/"+key, headers=headers(owner))).status_code == 409
+            duplicate = await client.post(path+"/tasks", headers=headers(owner), json=payload)
+            assert duplicate.json()["workflow_run_id"] == key
+    finally:
+        await workflow.close()
+        await supervisor.close()

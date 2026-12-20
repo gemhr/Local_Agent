@@ -174,6 +174,15 @@ def observed_model(messages, *, generation_options, insufficient=False, **_):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["approved", "rejected", "unknown", "insufficient", "wrong_worktree", "crlf", "inconsistent", "drift", "recover"])
 async def test_ci_repair_workflow_freezes_exact_approval(clean_database, tmp_path, monkeypatch, mode):
+    await _repair_case(clean_database, tmp_path, monkeypatch, mode)
+
+
+@pytest.mark.asyncio
+async def test_team_rejects_local_repair_before_dispatch(clean_database, tmp_path, monkeypatch):
+    await _repair_case(clean_database, tmp_path, monkeypatch, "team")
+
+
+async def _repair_case(clean_database, tmp_path, monkeypatch, mode):
     from server import RunExecutionSupervisor
     from tests.test_stage6_wp2_ownership import _ROLE_IDS, _create_user, _ensure_roles, _principal
 
@@ -228,11 +237,19 @@ async def test_ci_repair_workflow_freezes_exact_approval(clean_database, tmp_pat
     await _ensure_roles(clean_database)
     async with clean_database.transaction() as session:
         session.add(UserRoleRow(user_id=principal.user_id, role_id=_ROLE_IDS["USER"]))
-    space = (await spaces.create_team(principal, "CI repair")).space
+    space = next(a.space for a in await spaces.list_spaces(principal) if a.space.kind == "PERSONAL")
     reviewer = _principal(await _create_user(clean_database, ("USER",), tenant_id=principal.tenant_id),
                           "USER", tenant_id=principal.tenant_id)
-    await spaces.put_member(principal, space.id, reviewer.user_id, "MEMBER")
+
     try:
+        if mode == "team":
+            from core.workspace.service import WorkspaceError
+            team = (await spaces.create_team(principal, "CI repair")).space
+            with pytest.raises(WorkspaceError, match="WORKSPACE_RUNTIME_LEGACY_TARGET"):
+                await config.copy_workflow(principal, team.id, WorkflowCopy(
+                    template_id=TEMPLATE.workflow_id, template_version=TEMPLATE.workflow_version, name="Repair"))
+            assert not transport_calls and not service._workers
+            return
         draft = await config.copy_workflow(principal, space.id, WorkflowCopy(
             template_id=TEMPLATE.workflow_id, template_version=TEMPLATE.workflow_version, name="Repair"))
         await config.save_workflow(principal, space.id, draft["id"], WorkflowEdit(
@@ -282,18 +299,18 @@ async def test_ci_repair_workflow_freezes_exact_approval(clean_database, tmp_pat
             _, steps, approval = await service._repository.snapshot(run_id)
             patch = steps[1].artifact_ref
             kwargs = dict(binding_digest=approval.binding_digest, diff_digest=patch["diff_digest"])
-            await spaces.put_member(principal, space.id, reviewer.user_id, "ADMIN")
+
             with pytest.raises(WorkflowError, match="CI_REPAIR_PATCH_INVALID"):
-                await service.repair_artifact(reviewer, run_id)
+                await service.repair_artifact(principal, run_id)
             with pytest.raises(WorkflowError, match="CI_REPAIR_PATCH_INVALID"):
-                await service.decide_approval(reviewer, run_id, approval.approval_id, "APPROVE", **kwargs)
+                await service.decide_approval(principal, run_id, approval.approval_id, "APPROVE", **kwargs)
             assert (await service.get(principal, run_id))["approval"]["status"] == "PENDING"
             # 仅在接纳旧批准时模拟历史校验，随后用生产校验检查真实持久行。
             with monkeypatch.context() as old_validation:
                 old_validation.setattr(artifacts, "_verify_patch", lambda *_: None)
                 # 历史批准时磁盘与封存的候选一致。
                 (root / artifacts.TARGET).write_bytes(patch["after"].encode("utf-8"))
-                approved = await service.decide_approval(reviewer, run_id, approval.approval_id, "APPROVE", **kwargs)
+                approved = await service.decide_approval(principal, run_id, approval.approval_id, "APPROVE", **kwargs)
             assert approved["status"] == "APPROVED" and approved["consumed_at"] is None
             await service.resume(principal, run_id)
             invalidated = await finish_worker()
@@ -302,19 +319,19 @@ async def test_ci_repair_workflow_freezes_exact_approval(clean_database, tmp_pat
             assert invalidated["steps"][2]["platform_run_id"] is None
             return
         assert final["status"] == "WAITING_APPROVAL", final
-        patch = await service.repair_artifact(reviewer, run_id)
+        patch = await service.repair_artifact(principal, run_id)
         assert patch["opencode_run_id"] == final["steps"][1]["platform_run_id"]
         assert patch["external_session_id"] == "ses_repair"
         approval = final["approval"]
         kwargs = dict(binding_digest=approval["binding_digest"], diff_digest=patch["diff_digest"])
         with pytest.raises(AuthError):
             await service.decide_approval(reviewer, run_id, approval["approval_id"], "APPROVE", **kwargs)
-        await spaces.put_member(principal, space.id, reviewer.user_id, "ADMIN")
+
         with pytest.raises(WorkflowError, match="CI_REPAIR_DIFF_MISMATCH"):
-            await service.decide_approval(reviewer, run_id, approval["approval_id"], "APPROVE",
+            await service.decide_approval(principal, run_id, approval["approval_id"], "APPROVE",
                 binding_digest=kwargs["binding_digest"], diff_digest="0" * 64)
         decision = "REJECT" if mode == "rejected" else "APPROVE"
-        decided = await service.decide_approval(reviewer, run_id, approval["approval_id"], decision, **kwargs)
+        decided = await service.decide_approval(principal, run_id, approval["approval_id"], decision, **kwargs)
         assert decided["consumed_at"] is None
         with pytest.raises(AuthError):
             await service.resume(reviewer, run_id)

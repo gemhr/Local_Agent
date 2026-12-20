@@ -59,6 +59,21 @@ class WorkflowService:
         self._ci_investigation = ci_investigation
         self._workers: dict[str, asyncio.Task] = {}
         self._closed = False
+        self._recovery = None
+
+    def start_recovery(self):
+        if self._recovery is None:
+            self._recovery = asyncio.create_task(self._scan(), name="workflow-recovery")
+
+    async def _scan(self):
+        from sqlalchemy.exc import SQLAlchemyError
+        from core.agent_platform.task_loop import reconcile_tasks
+        while not self._closed:
+            try:
+                await reconcile_tasks(self._repository.database)
+            except SQLAlchemyError:
+                logger.warning("任务恢复扫描数据库不可用")
+            await asyncio.sleep(15)
 
     def _admitting(self):
         return not self._closed and self._admission_gate.accepts_new_runs
@@ -228,7 +243,7 @@ class WorkflowService:
                 raise WorkflowError("WORKFLOW_DEFINITION_DRIFT")
             if created:
                 await self._start(run.workflow_run_id, principal)
-        if (run.workflow_id != workflow_id or run.space_id != space_id or run.handoff_input != handoff_input
+        if (run.mode != "legacy" or run.workflow_id != workflow_id or run.space_id != space_id or run.handoff_input != handoff_input
                 or run.evaluation_link != evaluation_link
                 or (expected_version is not None and run.workflow_version != expected_version)
                 or (evaluation_digest is not None and run.definition_digest != evaluation_digest)):
@@ -294,6 +309,10 @@ class WorkflowService:
     async def _authorize(self, principal, run_id, action, *, share_workspace_read=False):
         await self._authz.require_current_human(principal)
         await self._authz.authorize(principal, "WORKFLOW_RUN", run_id, action, share_workspace_read=share_workspace_read)
+        from core.persistence.models import WorkflowRunRow
+        async with self._repository.database.session() as session:
+            if await session.scalar(select(WorkflowRunRow.mode).where(WorkflowRunRow.workflow_run_id == run_id)) != "legacy":
+                raise WorkflowError("WORKFLOW_MODE_CONFLICT")
 
     async def _dsh_binding(self, principal, space_id, pin):
         bindings = WorkspaceRuntimeBindings(self._repository.database, self._application)
@@ -421,13 +440,17 @@ class WorkflowService:
             "consumed_at": approval.consumed_at,
         }
 
-    async def _start(self, run_id, principal):
+    async def _start(self, run_id, principal, *, task_loop=False):
         if run_id in self._workers or not self._admitting():
             return
         slot = await self._supervisor.try_acquire_slot()
         if slot is None:
             return
-        worker = self._drive(run_id, principal)
+        if task_loop:
+            from core.agent_platform.task_loop import drive
+            worker = drive(self, run_id, principal)
+        else:
+            worker = self._drive(run_id, principal)
         try:
             task = asyncio.create_task(worker, name=f"workflow:{run_id}")
         except BaseException:
@@ -445,6 +468,9 @@ class WorkflowService:
 
     async def close(self):
         self._closed = True
+        if self._recovery:
+            self._recovery.cancel()
+            await asyncio.gather(self._recovery, return_exceptions=True)
         workers = tuple(self._workers.values())
         for worker in workers:
             worker.cancel()

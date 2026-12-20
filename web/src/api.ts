@@ -185,11 +185,12 @@ export class WorkspaceApi {
     return this.request<unknown>(path, { method: 'POST', signal, body: body && JSON.stringify(body) })
   }
 
-  async eventStream(runId: string, cursor: number, signal: AbortSignal) {
+  async eventStream(runId: string, cursor: number, signal: AbortSignal, task = false) {
     const opening = new AbortController()
     const timer = setTimeout(() => opening.abort(), 12_000)
     try {
-      const response = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/events?after_cursor=${cursor}`, {
+      const prefix = task ? 'workspace/tasks/WORKFLOW' : 'runs'
+      const response = await fetch(`/api/v1/${prefix}/${encodeURIComponent(runId)}/events?after_cursor=${cursor}`, {
         headers: { Authorization: `Bearer ${this.#token}`, Accept: 'text/event-stream' },
         signal: AbortSignal.any([signal, opening.signal]), cache: 'no-store', credentials: 'omit', redirect: 'error',
       })

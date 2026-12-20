@@ -62,7 +62,10 @@ class WorkflowRepository:
 
     @staticmethod
     async def _lock_workflow(session, run_id):
-        return await session.get(WorkflowRunRow, run_id, with_for_update=True)
+        run = await session.get(WorkflowRunRow, run_id, with_for_update=True)
+        if run is not None and run.mode != "legacy":
+            raise ValueError("WORKFLOW_MODE_CONFLICT")
+        return run
 
     @staticmethod
     async def _step(session, run_id, position):
@@ -150,7 +153,7 @@ class WorkflowRepository:
     async def snapshot(self, run_id, *, lock=True):
         async with self.database.transaction() as session:
             run = await session.get(WorkflowRunRow, run_id, with_for_update=lock)
-            if run is None:
+            if run is None or run.mode != "legacy":
                 return None, (), None
             steps = tuple(await session.scalars(select(WorkflowStepRunRow).where(
                 WorkflowStepRunRow.workflow_run_id == run_id,

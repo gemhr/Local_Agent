@@ -46,6 +46,7 @@ type Release = {
 }
 type Workflow = { id: string; name: string; template_id: string; template_version: string; revision: number | null; draft: Draft | null; versions: Release[] }
 type TaskReceipt = { kind: string; status: string; run_id?: string; workflow_run_id?: string; events_url?: string; detail_url?: string }
+type GraphRelease = { name: string; workflow_id: string; version: string }
 
 function useQuery<T>({ api, space }: PageProps, path: string, enabled = true) {
   const [data, setData] = useState<T>()
@@ -570,6 +571,17 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
   const [incident, setIncident] = useState('')
   const [execution, setExecution] = useState('')
   const [receipt, setReceipt] = useState<TaskReceipt>()
+  const [source, setSource] = useState('')
+  const [terms, setTerms] = useState<Record<string, string>>({})
+  const [graphApproval, setGraphApproval] = useState(false)
+  const [graphName, setGraphName] = useState('')
+  const graphId = useRef(crypto.randomUUID())
+  const graphs = useQuery<GraphRelease[]>(props, 'workflow-graphs', mode === 'PUBLISHED_GRAPH')
+  const [graphVersion, setGraphVersion] = useState('')
+  const published = graphs.data?.find(g => g.version === graphVersion)
+  const loop = mode === 'DYNAMIC' || mode === 'GRAPH'
+  const targets = agents.filter(a => !a.personal_runtime && terms[a.id]?.trim()).map(a =>
+    ({ config_id: a.id, revision: a.revision, contains: terms[a.id].trim() }))
   const key = useRef<{ payload: string; requestId: string } | undefined>(undefined)
   const [timeout, setTimeoutSeconds] = useState('')
   const { save, busy, error } = useMutation(props)
@@ -582,13 +594,27 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
   const textInstances = runtimes.filter(item => item.kind === runtime && item.purposes.includes('AGENT_TEXT'))
   const hasRuntime = (kind: string) => base?.runtime_kinds.includes(kind) &&
     runtimes.some(item => item.kind === kind && item.purposes.includes('AGENT_TEXT'))
-  const canSubmit = mode === 'WORKFLOW' ? !!release && !release.legacy_target : !!base && (!configId || !!config) &&
+  const canSubmit = mode === 'PUBLISHED_GRAPH' ? !!published : loop ? targets.length >= 2 && targets.length <= 6 : mode === 'WORKFLOW' ? !!release && !release.legacy_target : !!base && (!configId || !!config) &&
     (!!personal || runtime === 'NATIVE' || textInstances.some(item => item.id === instanceId))
+
+  const graph = mode === 'GRAPH' ? {
+    visits: targets.length, nodes: targets.map((_, i) => ({
+      key: 'check' + i, kind: 'agent', agent: 'a' + (i + 1), approval: graphApproval && i === 0,
+      default: {target: i + 1 === targets.length ? 'SUCCESS' : 'check' + (i + 1)}
+    }))
+  } : undefined
+
+  function publishGraph() {
+    void save<GraphRelease>('workflow-graphs/publish', 'POST', {
+      kind: 'GRAPH', name: graphName, workflow_id: graphId.current, goal: input, targets, graph
+    }, release => { setGraphVersion(release.version); setMode('PUBLISHED_GRAPH'); graphs.reload() })
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!canSubmit || busy || receipt || (!personal && sandbox && runtime === 'NATIVE' && (readingFiles || fileError))) return
-    const payload = mode === 'WORKFLOW' && release && workflow ? {
+    if (!canSubmit || busy || receipt || (mode === 'AGENT' && !personal && sandbox && runtime === 'NATIVE' && (readingFiles || fileError))) return
+    const payload = mode === 'PUBLISHED_GRAPH' && published ? {kind: mode, workflow_id: published.workflow_id, version: graphVersion, source}
+      : loop ? {kind: mode, source, goal: input, targets, graph: graphApproval ? graph : undefined} : mode === 'WORKFLOW' && release && workflow ? {
       kind: mode, workflow_id: workflow.id, version: release.version,
       ...(release.requires_ci_input && { incident_id: incident.trim(), execution_id: execution.trim() }),
     } : {
@@ -638,8 +664,31 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
       <form className="definition-form" onSubmit={submit}>
         <div><label htmlFor="task-kind">任务类型</label><select id="task-kind" value={mode} onChange={event => setMode(event.target.value)}>
           <option value="AGENT">单 Agent</option><option value="WORKFLOW">Workflow</option>
+          <option value="DYNAMIC">动态任务 · 材料核验</option><option value="GRAPH">顺序核验</option>
+          <option value="PUBLISHED_GRAPH">已发布固定图</option>
         </select></div>
-        {mode === 'AGENT' ? <>
+        {mode === 'PUBLISHED_GRAPH' ? <>
+          <label>固定图版本<select value={graphVersion} onChange={e => setGraphVersion(e.target.value)}>
+            <option value="">请选择已发布版本</option>
+            {graphs.data?.map(g => <option key={g.version} value={g.version}>{g.name} · {g.version.slice(0, 12)}</option>)}
+          </select></label>
+          {graphs.error && <Banner tone="error">{graphs.error}</Banner>}
+          <label>只读材料<textarea required rows={7} maxLength={4000} value={source} onChange={e => setSource(e.target.value)} /></label>
+        </> : loop ? <>
+          <label>核验目标<input required maxLength={4000} value={input} onChange={e => setInput(e.target.value)} /></label>
+          {mode === 'GRAPH' && props.space.role !== 'MEMBER' && <>
+            <label><input type="checkbox" checked={graphApproval} onChange={e => setGraphApproval(e.target.checked)} />首步需发起人审批（限空间管理员或所有者）</label>
+            <label>固定图名称<input maxLength={120} value={graphName} onChange={e => setGraphName(e.target.value)} /></label>
+            <button type="button" className="button secondary" disabled={!canSubmit || busy || !input.trim() || !graphName.trim()}
+              onClick={publishGraph}>发布固定图（不含材料）</button>
+          </>}
+          <label>只读材料<textarea required rows={7} maxLength={4000} value={source} onChange={e => setSource(e.target.value)} /></label>
+          <p>为 2 至 6 个 Native Agent 分别填写关键词。每个 Agent 需引用包含该词的完整原文行。留空的 Agent 不参与。</p>
+          {agents.filter(a => !a.personal_runtime).map(a => <label key={a.id}>{a.name} · 修订 {a.revision}
+            <input maxLength={120} value={terms[a.id] ?? ''} onChange={e => setTerms({...terms, [a.id]: e.target.value})} />
+          </label>)}
+          {agents.filter(a => !a.personal_runtime).length < 2 && <Link to={`/agents?space=${props.space.id}`}>请先配置两个 Native Agent</Link>}
+        </> : mode === 'AGENT' ? <>
           <div><label htmlFor="task-agent">选择 Agent</label><select id="task-agent" value={configId}
             onChange={event => { setConfigId(event.target.value); setRuntime('NATIVE') }}>
             <option value="">注册入口 · {base?.id} @{base?.version}</option>

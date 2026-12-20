@@ -1086,6 +1086,19 @@ class CoordinatedRuntimeFactory:
             raise ValueError("CI_STATUS_TRUSTED_BINDING_REQUIRED")
         if selected_policy not in {"fixed-plan.v1", LOOP_POLICY, LOOP_POLICY_V2}:
             raise ValueError("unsupported execution policy")
+        if workflow_dispatch_token and workflow_dispatch_token.startswith("task:"):
+            if agent_id != "core_router" or selected_policy != "fixed-plan.v1" or rehydrated_root:
+                raise ValueError("TASK_RUNTIME_DENIED")
+            persist = False
+            static_plan = self._router.build_single_agent_plan(agent_id, query)
+            from core.persistence.repositories.workflow_checkpoints import token_envelope
+            bounds = token_envelope(query)
+            tool_limit = int(workflow_dispatch_token.endswith(":1"))
+            budget = RunBudget(max_model_calls=1, max_remote_model_calls=1, max_tool_calls=tool_limit,
+                               max_input_tokens=bounds["input_tokens"], max_output_tokens=bounds["output_tokens"],
+                               max_total_tokens=bounds["total_tokens"],
+                               max_retries=0, max_concurrency=1, max_step_starts=1,
+                               max_elapsed_seconds=min(90, timeout_seconds or 90))
         explicit_budget, explicit_loop_policy = budget, loop_policy
         if selected_policy in {LOOP_POLICY, LOOP_POLICY_V2}:
             if self._agent_registry.resolve(agent_id).workflow is not None:
@@ -1206,6 +1219,10 @@ class CoordinatedRuntimeFactory:
                 lambda: durable_control.assert_current(durable_lease)
             )
             run_context.attach_durable_lease(durable_lease)
+            if workflow_dispatch_token and workflow_dispatch_token.startswith("task:"):
+                import json
+                run_context.task_intent = workflow_dispatch_token.split(":")[1]
+                run_context.task_evidence = json.loads(query) if tool_limit else None
             repository = self._execution_repository or getattr(
                 self._services, "execution_repository", None
             )

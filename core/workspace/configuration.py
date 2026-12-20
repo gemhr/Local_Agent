@@ -277,3 +277,35 @@ class WorkspaceConfiguration:
             row.published_revision = revision
             await session.flush()
             return await self._workflow_view(session, row, True)
+
+    async def publish_graph(self, principal, space_id, payload):
+        from core.runtime.execution_aggregate import canonical_payload_digest
+
+        async with self.database.transaction() as session:
+            await WorkspaceService.require_write_access_in_session(session, principal, space_id, manage=True)
+            definition = self.application.workspace_text_agent()
+            for target in payload.targets:
+                agent = await self.agent_in_space(session, principal, space_id, target.config_id)
+                _check_revision(agent.revision, target.revision)
+                if (agent.personal_runtime is not None or agent.base_agent_id != definition.agent_id
+                        or agent.base_agent_version != definition.agent_version):
+                    raise WorkspaceError("TASK_TARGET_DENIED", 409, "图仅允许已授权 Native 文本配置")
+            snapshot = dict(mode="graph", space_id=str(space_id), tenant_id=principal.tenant_id,
+                            agent_version=definition.agent_version, lookup="task_evidence_line" in definition.allowed_tools,
+                            graph_release=payload.model_dump(mode="json"))
+            version = canonical_payload_digest(snapshot)
+            key = "graph:"+str(payload.workflow_id)
+            if not await session.get(WorkflowVersionRow, (key, version)):
+                session.add(WorkflowVersionRow(workflow_id=key, workflow_version=version,
+                                              definition_digest=version, definition_snapshot=snapshot))
+            return dict(workflow_id=payload.workflow_id, version=version, name=payload.name)
+
+    async def published_graphs(self, principal, space_id):
+        async with self.database.session() as session:
+            await WorkspaceService.require_access_in_session(session, principal, space_id)
+            snapshot = WorkflowVersionRow.definition_snapshot
+            rows = await session.scalars(select(WorkflowVersionRow).where(
+                snapshot["mode"].astext == "graph", snapshot["space_id"].astext == str(space_id),
+                snapshot["tenant_id"].astext == principal.tenant_id).order_by(WorkflowVersionRow.workflow_id))
+            return [dict(workflow_id=row.workflow_id[6:], version=row.workflow_version,
+                         name=row.definition_snapshot["graph_release"]["name"]) for row in rows]

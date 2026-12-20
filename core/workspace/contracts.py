@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from core.agent_platform.workflow_plans import FixedGraph
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120, pattern=r"^[^\x00]+$")]
 Identifier = Annotated[str, StringConstraints(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")]
@@ -111,4 +112,72 @@ class WorkflowTaskLaunch(WorkspaceInput):
         return self
 
 
-TaskLaunch = Annotated[AgentTask | WorkflowTaskLaunch, Field(discriminator="kind")]
+class EvidenceTarget(WorkspaceInput):
+    config_id: UUID
+    revision: Revision
+    contains: Annotated[str, Field(min_length=1, max_length=120)]
+    after: Identifier | None = None
+
+
+class TaskLimits(WorkspaceInput):
+    input_tokens: int = Field(131072, ge=1, le=1048576, strict=True)
+    output_tokens: int = Field(24576, ge=1, le=24576, strict=True)
+    total_tokens: int = Field(155648, ge=1, le=1073152, strict=True)
+    no_progress: int = Field(3, ge=1, le=12, strict=True)
+
+
+class EvidenceDefinition(WorkspaceInput):
+    limits: TaskLimits = Field(default_factory=TaskLimits)
+    kind: Literal["DYNAMIC", "GRAPH"]
+    goal: Instruction
+    targets: list[EvidenceTarget] = Field(min_length=2, max_length=6)
+    graph: FixedGraph | None = None
+
+    @model_validator(mode="after")
+    def distinct_targets(self):
+        for i, target in enumerate(self.targets):
+            if target.after and (self.kind != "DYNAMIC" or target.after not in {f"a{j+1}" for j in range(i)}):
+                raise ValueError("顺序验收只能引用前序目标")
+        if self.graph:
+            if self.kind != "GRAPH" or self.graph.visits > 12:
+                raise ValueError("固定图最多允许 12 次访问")
+            aliases = {f"a{i+1}" for i in range(len(self.targets))}
+            self.graph.validate_catalog(aliases, aliases)
+            if {n.agent for n in self.graph.nodes if n.agent} != aliases:
+                raise ValueError("固定图必须覆盖全部验收目标")
+        if len({(t.config_id, t.contains) for t in self.targets}) != len(self.targets) or any(
+                not t.contains.strip() or "\n" in t.contains for t in self.targets):
+            raise ValueError("需要不同的配置与单行验收关键词组合")
+        return self
+
+
+class EvidenceTask(EvidenceDefinition):
+    request_id: UUID
+    source: Instruction
+
+
+class GraphPublication(EvidenceDefinition):
+    kind: Literal["GRAPH"]
+    graph: FixedGraph
+    name: Name
+    workflow_id: UUID
+
+
+class PublishedGraphTask(WorkspaceInput):
+    kind: Literal["PUBLISHED_GRAPH"]
+    workflow_id: UUID
+    version: Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
+    source: Instruction
+    request_id: UUID
+
+
+TaskLaunch = Annotated[AgentTask | WorkflowTaskLaunch | EvidenceTask | PublishedGraphTask, Field(discriminator="kind")]
+
+
+class TaskCommand(WorkspaceInput):
+    request_id: UUID
+    revision: Revision
+    visit: int = Field(ge=0, strict=True)
+    digest: Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
+    binding: str | None = Field(default=None, max_length=64)
+    supplement: Instruction | None = None

@@ -10,6 +10,7 @@ from core.persistence.models import (
     RuntimeEventJournalRow as Journal, RuntimeRunExecutionRow as Execution,
     SpaceRow, WorkflowApprovalRow as Approval, WorkflowRunRow as Workflow,
     WorkflowStepRunRow as WorkflowStep,
+    WorkflowTaskEventRow,
     WorkflowVersionRow as Version, WorkspaceAgentSubmissionRow as Agent,
 )
 from core.persistence.repositories.spaces import SpaceRepository
@@ -92,9 +93,12 @@ def _workflow_tasks(spaces):
     return select(
         literal("WORKFLOW").label("task_kind"), Workflow.workflow_run_id.label("task_id"),
         spaces.c.id.label("space_id"), spaces.c.name.label("space_name"), spaces.c.role,
-        Workflow.owner_user_id, func.coalesce(Version.definition_snapshot["name"].astext, Workflow.workflow_id).label("title"),
+        Workflow.owner_user_id, case((Workflow.mode == "dynamic", "动态核验任务"),
+            (Workflow.mode == "graph", "顺序核验任务"),
+            else_=func.coalesce(Version.definition_snapshot["name"].astext, Workflow.workflow_id)).label("title"),
         Workflow.workflow_id.label("definition_id"), Workflow.workflow_version.label("version"),
-        case((Version.definition_snapshot["definition"]["tasks"][0]["runtime_kind"].astext == "DSH",
+        case((Workflow.mode != "legacy", "NATIVE"),
+             (Version.definition_snapshot["definition"]["tasks"][0]["runtime_kind"].astext == "DSH",
               "DSH → NATIVE"), else_="OPENCODE → NATIVE").label("runtime_kind"),
         Workflow.status.label("source_status"),
         case((_awaiting_owner(), "AWAITING_OWNER"), else_=Workflow.status).label("status"),
@@ -152,6 +156,29 @@ async def task_detail(database, application, workflow, authorization, principal,
         raise AuthError(AUTHORIZATION_OBJECT_NOT_OWNED, 404)
     task = page["items"][0]
     if kind == "WORKFLOW":
+        if task["runtime_kind"] == "NATIVE":
+            await authorization.authorize(principal, "WORKFLOW_RUN", task_id, "READ", share_workspace_read=True)
+            async with database.session() as session:
+                row = await session.get(Workflow, task_id)
+                data = row.checkpoint
+                events = await session.scalars(select(WorkflowTaskEventRow).where(
+                    WorkflowTaskEventRow.task_id == task_id, WorkflowTaskEventRow.sequence <= row.revision
+                ).order_by(WorkflowTaskEventRow.sequence))
+                now = await session.scalar(select(func.clock_timestamp()))
+                task.update(status=row.status, reason=row.reason, can_approve=task["can_approve"] and row.owner_user_id == principal.user_id,
+                    can_resume=row.owner_user_id == principal.user_id and row.status in ("PENDING","RUNNING","PAUSED")
+                    and (not row.lease_until or now >= row.lease_until) and now < row.deadline and row.reason not in ("INCOMPLETE","NO_PROGRESS","BUDGET_EXHAUSTED","REPLAN_EXHAUSTED"),
+                    loop=dict(mode=row.mode, revision=row.revision, digest=row.definition_digest, deadline=row.deadline,
+                              goal=data["goal"], totals=data["totals"], pending=data.get("pending"),
+                              no_progress=data["no_progress"], progress_limit=data["limits"]["no_progress"],
+                              visit=data["visit"], version=data["version"], remaining=data["remaining"],
+                              binding=data.get("binding"), cursor=data.get("cursor"),
+                              completed=data["completed"], plans=data["plans"],
+                              events=[dict(sequence=e.sequence, kind=e.kind, step=e.facts.get("step"),
+                                           visit=e.facts.get("visit"), run_id=e.platform_run_id,
+                                           settlement=e.facts if e.kind == "SETTLED" else None,
+                                           review=e.facts if e.kind == "REVIEW" else None) for e in events]))
+            return task
         view = await workflow.get(principal, task_id)
         view.pop("frozen_ci_input", None)
         task["workflow"] = view

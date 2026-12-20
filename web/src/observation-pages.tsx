@@ -43,6 +43,15 @@ type SandboxStatus = {
     receipt?: { stdout?: string; stderr?: string; truncated?: boolean } }[]
 }
 type Detail = Task & {
+  loop?: { mode: string; revision: number; digest: string; deadline: string; visit: number; version: number
+    goal: string; totals: Record<string, number>; pending?: {reserved: Record<string, number>}
+    no_progress: number; progress_limit: number
+    binding?: string; cursor?: string; remaining: Record<string, number>
+    plans: {version: number; reason: string; definition: {steps?: {key:string; goal:string; agent:string}[]; nodes?: {key:string; kind:string; agent?:string}[]}}[]
+    events: {sequence:number; kind:string; visit?:number; step?:string; run_id?:string
+      settlement?: {usage:Record<string, number>; token_source:string; outcome:string; evidence_refs:{kind:string;digest:string;run_id:string}[]}
+      review?: {identity:string; accepted:boolean}}[]
+    completed: Record<string, {run_id:string; digest:string; tool?:string; operation_id?:string}> }
   result?: Result; configuration_revision?: number; runtime_instance_id?: string; input_digest?: string
   resource_status?: string; cancel_reason?: string; cancel_state?: string; binding_revision?: number
   sandbox?: SandboxStatus
@@ -86,9 +95,23 @@ function useObservation<T>(api: WorkspaceApi, path: string | null, pollMs = 0) {
     const target = path
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
+    let cursor: number | undefined
     async function read() {
       try {
+        if (cursor !== undefined) {
+          try {
+            const events = await api.eventStream(target.split('/').at(-1)!, cursor, controller.signal, true)
+            const batch = await events.getReader().read()
+            if (batch.done && !controller.signal.aborted) {
+              timer = setTimeout(() => void read(), pollMs)
+              return
+            }
+          } catch (error) {
+            if (isRevocation(error) || controller.signal.aborted) throw error
+          }
+        }
         const data = await api.observation<T>(target, controller.signal)
+        if (target.startsWith('/workspace/tasks/WORKFLOW/')) cursor = (data as Detail).loop?.revision
         if (!controller.signal.aborted) { setSnapshot({ path: target, data }); setFailure(undefined) }
       } catch (error) {
         if (controller.signal.aborted) return
@@ -219,8 +242,8 @@ function ResultPanel({ result }: { result?: Result }) {
   </div>
 }
 
-function StepResult({ api, step }: { api: WorkspaceApi; step: Step }) {
-  const query = useObservation<Result>(api, `/runs/${encodeURIComponent(step.platform_run_id!)}/confirmed-result`)
+function StepResult({ api, run }: { api: WorkspaceApi; run: string }) {
+  const query = useObservation<Result>(api, `/runs/${encodeURIComponent(run)}/confirmed-result`)
   return <><ResultPanel result={query.data} />{query.error && <p className="muted">{query.error}</p>}</>
 }
 
@@ -243,13 +266,15 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState<{ tone: 'notice' | 'error'; text: string }>()
   const [confirmCancel, setConfirmCancel] = useState(false)
+  const [supplement, setSupplement] = useState('')
   const [selectedRun, setSelectedRun] = useState<string>()
   const [gateInput, setGateInput] = useState('')
   const [gateID, setGateID] = useState('')
   const task = query.data
   const wf = task?.workflow
   const approval = wf?.approval
-  const actionPath = kind === 'WORKFLOW' ? `/workflow-runs/${id}` : `/runs/${id}`
+  const loop = task?.loop
+  const actionPath = loop ? `/spaces/${task?.space_id}/task-loops/${id}` : kind === 'WORKFLOW' ? `/workflow-runs/${id}` : `/runs/${id}`
   const patchQuery = useObservation<RepairArtifact>(api, wf?.repair_artifact_available ? `${actionPath}/repair-artifact` : null)
   const patch = patchQuery.data
   const gate = useObservation<RepairGate>(api, wf?.repair_replay && gateID ? `${actionPath}/repair-gate/${encodeURIComponent(gateID)}` : null)
@@ -272,7 +297,10 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
     setPending(true)
     setMessage(undefined)
     try {
-      await api.taskAction(`${actionPath}/${action}`, new AbortController().signal, body)
+      await api.taskAction(`${actionPath}/${action}`, new AbortController().signal, loop ? {
+        request_id: crypto.randomUUID(), revision: loop.revision, visit: loop.visit, digest: loop.digest,
+        binding: loop.binding, supplement: action === 'resume' && task?.reason === 'WAIT_USER' ? supplement : undefined
+      } : body)
       setMessage({ tone: 'notice', text: '操作已提交。' })
       setConfirmCancel(false)
     } catch (failure) {
@@ -319,6 +347,41 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
     {message && <Banner tone={message.tone}>{message.text}</Banner>}
     <div className="observation-layout">
       <div className="space-detail">
+        {loop && <section className="panel">
+          <h2>计划 v{loop.version} · 已访问 {loop.visit} 次</h2>
+          <p>冻结目标 · {loop.goal}</p>
+          <p>截止 {stamp(loop.deadline)} · 连续无进展 {loop.no_progress} / {loop.progress_limit}</p>
+          {task.reason && <p role="status">当前原因 · {task.reason}</p>}
+          <details open><summary>任务额度 · 剩余 / 上限</summary>
+            {Object.entries(loop.totals).map(([key, limit]) => <div key={key}>{key} · {loop.remaining[key]} / {limit}
+              {loop.pending?.reserved[key] != null && <> · 预约 {loop.pending.reserved[key]}</>}</div>)}
+          </details>
+          {loop.plans.map(p => <details key={p.version} open={p.version === loop.version}>
+            <summary>版本 {p.version} · {p.reason}</summary>
+            {p.definition.steps?.map(s => <p key={s.key}>{s.key} · {s.agent} · {s.goal}</p>)}
+            {p.definition.nodes?.map(n => <p key={n.key}>{n.key} · {n.agent ?? '条件验证'}</p>)}
+          </details>)}
+          <h3>执行记录</h3>
+          {loop.events.filter(e => e.run_id).map(e => <button key={e.sequence} className="button secondary"
+            onClick={() => setSelectedRun(e.run_id)}>#{e.visit} {e.step} · {e.run_id}</button>)}
+          {loop.events.map(e => e.settlement ? <details key={e.sequence}>
+            <summary>#{e.visit} {e.settlement.outcome} · Token {e.settlement.usage.total_tokens} · {e.settlement.token_source}</summary>
+            <p>输入 {e.settlement.usage.input_tokens} · 输出 {e.settlement.usage.output_tokens}</p>
+            {e.settlement.evidence_refs.map(ref => <p className="identifier" key={ref.kind}>{ref.kind} · {ref.run_id} · {ref.digest}</p>)}
+          </details> : e.review && <p key={e.sequence}>#{e.visit} {e.review.identity} · {e.review.accepted ? '通过' : '未通过'}</p>)}
+          <h3>已核验证据</h3>
+          {Object.entries(loop.completed).map(([k,v]) => <div key={v.run_id}>
+            <p className="identifier">{k} · {v.run_id} · SHA-256 {v.digest}</p>
+            {v.tool && <p className="identifier">{v.tool} · {v.operation_id}</p>}
+            <StepResult api={api} run={v.run_id} />
+          </div>)}
+          {task.can_approve && loop.binding && <>
+            <h3>待审批 · {loop.cursor}</h3><p className="identifier">{loop.binding}</p>
+            <button className="button primary" disabled={pending} onClick={() => void perform('approve')}>批准执行</button>
+            <button className="button secondary" disabled={pending} onClick={() => void perform('reject')}>拒绝</button>
+          </>}
+          {task.reason === 'WAIT_USER' && <label>补充材料<textarea value={supplement} onChange={e => setSupplement(e.target.value)} /></label>}
+        </section>}
         {task.sandbox && <section className="panel">
           <header className="panel-heading"><h2>Sandbox</h2>
             <span>{sandboxLabels[task.sandbox.state] ?? labels[task.sandbox.state] ?? task.sandbox.state}</span></header>
@@ -412,10 +475,10 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
           {step.reason && <p className="muted">原因 {step.reason}</p>}
           {step.artifact_ref && <ArtifactCard artifact={step.artifact_ref} approved={step.status === 'SUCCEEDED'} />}
           {step.platform_run_id && step.runtime_status === 'SUCCEEDED' && step.result_available && step.runtime_observation !== 'UNVERIFIED'
-            ? <StepResult key={step.platform_run_id} api={api} step={step} />
+            ? <StepResult key={step.platform_run_id} api={api} run={step.platform_run_id} />
             : <ResultPanel />}
           {step.platform_run_id && <button className="text-button" onClick={() => setSelectedRun(step.platform_run_id!)}>查看此步骤事件</button>}
-        </li>)}</ol> : <section className="panel"><ResultPanel result={task.result} /></section>}
+        </li>)}</ol> : !loop && <section className="panel"><ResultPanel result={task.result} /></section>}
         {selectedRun && <button className="button secondary" onClick={() => setSelectedRun(undefined)}>跟踪当前步骤</button>}
         {eventRunId && <RunEvents key={eventRunId} api={api} runId={eventRunId} active={live}
           approvals={!!task.sandbox} onRevoked={query.clear} />}

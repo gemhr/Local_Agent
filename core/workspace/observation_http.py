@@ -96,3 +96,18 @@ async def confirmed_result(request: Request, principal: Actor, run_id: str):
     state = request.app.state
     await state.authorization_service.authorize(principal, "RUN", run_id, "READ", share_workspace_read=True)
     return await run_result(state.workspace_service.database, state.agent_application_service, run_id)
+
+
+@router.get("/workspace/tasks/WORKFLOW/{task_id}/events")
+async def task_events(request: Request, principal: Actor, task_id: UUID, after_cursor: int = Query(0, ge=0)):
+    """短连接补流，每次读回都经过工作台的当前权限检查。"""
+    import json
+    view = await detail(request, principal, "WORKFLOW", task_id)
+    loop = view.get("loop")
+    if not loop:
+        raise HTTPException(404)
+    if after_cursor > loop["revision"]:
+        raise HTTPException(409, "TASK_CURSOR_INVALID")
+    frames = [f"id: {event['sequence']}\ndata: {json.dumps(event)}\n\n"
+              for event in loop["events"] if event["sequence"] > after_cursor]
+    return Response("".join(frames), media_type="text/event-stream", headers={"Cache-Control": "no-store"})

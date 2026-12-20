@@ -548,6 +548,9 @@ def _build_tool_governance(
     from core.agent_platform.ci_status import register_policies as register_status_policies
     if "ci_query_execution_status" in tool_registry.registered_names:
         register_status_policies(catalog)
+    if "task_evidence_line" in tool_registry.registered_names:
+        from core.runtime.tool_governance import ToolPolicy
+        catalog.register(ToolPolicy(tool_name="task_evidence_line", allowed_agent_ids=frozenset({"core_router"})))
     from core.feature_impact.tools import register_policies as register_feature_policies
     if "search_feature_history" in tool_registry.registered_names:
         register_feature_policies(catalog)
@@ -1308,6 +1311,10 @@ async def lifespan(app: FastAPI):
             initialization_stack.track("sandbox_manager", sandbox_manager)
         except (OSError, ValueError):
             logger.warning("Sandbox Manager configuration rejected")
+    from core.agent_platform.evidence_tool import EvidenceLineTool, NAME as evidence_name
+    from core.runtime.tool_registry import ToolRegistration, ToolDescriptor
+    tool_registry.register(ToolRegistration(ToolDescriptor(name=evidence_name, description="核验已绑定材料行"),
+                                            EvidenceLineTool()))
     app.state.sandbox_manager = sandbox_manager
     sandbox_tools_enabled = bool(sandbox_manager and sandbox_manager.formal and settings.snapshot_store_enabled)
     if sandbox_tools_enabled:
@@ -1337,6 +1344,7 @@ async def lifespan(app: FastAPI):
     permission_seed = dict(builtin_tool_permission_seed(
         tool_registry.registered_names, registered_agent_ids
     ))
+    permission_seed[evidence_name] = frozenset({"core_router"})
     permission_limits = {
         name: agents for name, agents in permission_seed.items() if name.startswith("stage8_")
     }
@@ -1805,6 +1813,7 @@ async def lifespan(app: FastAPI):
             app.state.authorization_service, app.state.run_execution_supervisor, run_registry, runtime_services.admission_gate,
             ci_status=app.state.ci_status_service, ci_investigation=app.state.ci_investigation_service,
         )
+        workflow_service.start_recovery()
     app.state.workflow_service = workflow_service
     app.state.workspace_configuration = WorkspaceConfiguration(
         persistence_database, agent_application_service, workflow_service, compiled_agent_catalog.workflows,

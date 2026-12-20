@@ -26,6 +26,7 @@ from core.persistence.models import (
     UserRow,
     WorkflowRunRow,
     WorkflowStepRunRow,
+    WorkflowTaskEventRow,
 )
 from core.persistence.repositories.workflow_approvals import consume_approval, require_dispatch_approval
 from core.persistence.repositories.spaces import SpaceRepository
@@ -82,6 +83,12 @@ async def workflow_claim_allowed(
     """在调用方持有的 Run 锁下核对实际执行请求与持久预留。"""
     step = await session.scalar(select(WorkflowStepRunRow).where(WorkflowStepRunRow.platform_run_id == run_id))
     if step is None:
+        task_id = await session.scalar(select(WorkflowTaskEventRow.task_id).where(
+            WorkflowTaskEventRow.platform_run_id == run_id))
+        if task_id is not None:
+            from core.persistence.repositories.workflow_checkpoints import accept_native
+            return (runtime_kind == "NATIVE" and not already_admitted and not recovering
+                    and request is not None and await accept_native(session, task_id, run_id, request))
         return not repair_only and (request is None or request.workflow_dispatch_token is None)
     if step.runtime_kind != runtime_kind or step.status != "RESERVED":
         return False

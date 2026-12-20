@@ -5,7 +5,7 @@ AgentCore Web 是正式用户入口。AgentEvalOps Go API 和 Go Worker 分开�
 ## 启动基础设施
 
 - AgentCore 仓库默认位于 `D:/PythonProject/Local_Agent`。使用 [runtime_deployment_runbook.md](runtime_deployment_runbook.md) 中的 PostgreSQL、Redis、单进程后端和安装说明。
-- AgentEvalOps 仓库默认位于 `D:/PythonProject/AgentEvalOps`。复用 `docker-compose.go-rehearsal.yml` 的 PostgreSQL、迁移与 Go 服务，或按下方命令运行。两个项目分别创建数据库，并在各自仓库执行 Alembic。AgentCore 为 `uv run alembic upgrade head`，AgentEvalOps 在 `backend/` 为 `python -m alembic upgrade head`。当前 head 分别为 `0058_workflow_evaluation_link` 与 `c17a00100001`。
+- AgentEvalOps 仓库默认位于 `D:/PythonProject/AgentEvalOps`。复用 `docker-compose.go-rehearsal.yml` 的 PostgreSQL、迁移与 Go 服务，或按下方命令运行。两个项目分别创建数据库，并在各自仓库执行 Alembic。AgentCore 为 `uv run alembic upgrade head`，AgentEvalOps 在 `backend/` 为 `python -m alembic upgrade head`。当前 head 分别为 `0063_workflow_checkpoints` 与 `c17a00100001`。
 - AgentEvalOps 使用已授权的 Go writer cutover 流程及各自受限的 API 和 Worker 数据库角色。API 角色授权由 `go run ./cmd/api -print-role-grants <role>` 展开，再由数据库运营人员执行。应用启动只检查权限，不修改 writer epoch 或自行授予权限。
 
 ## 工作台、身份和签名
@@ -43,3 +43,16 @@ uv run python server.py
 - AgentCore `GET /readyz` 与 Go `GET /health/ready` 分别检查。工作台找不到静态资源时先构建 `web/dist` 并重启 AgentCore。评测显示未配置时检查 Secret、绑定文件及 Project 成员关系。服务不可用时检查 Go API 与通信地址。
 - Worker 的日志和 PostgreSQL 中的 Attempt、Work、Result 是执行诊断来源。AgentCore 的 Run、Trace 和确认输出由原接口核验。服务重启后通过原标识查询，未知接纳使用原幂等标识。
 - 使用各进程的正常终止信号。先让 Worker 停止获取任务并收口，再按既有部署流程停止 Go API、AgentCore 和基础设施。短期停止 Go API 不结束已有 Worker 或任务。重新启动时保留原数据库卷及部署身份。
+
+## 工作台只读核验任务
+
+升级到 `0063_workflow_checkpoints` 后，原 Workflow 仍使用 `legacy`。已有新版任务、任务事件或已发布图时拒绝降级。无需新增服务。只读核验按以下合同运行。
+
+- `POST /api/v1/spaces/{space_id}/tasks` 接受 `DYNAMIC`、`GRAPH` 和 `PUBLISHED_GRAPH`。前两者包含 request_id、goal、source、targets。2 至 6 个 target 分别给出 Native 配置的 config_id、revision 和完整单行中必须包含的 contains。服务端为其分配 a1、a2 等别名。同一配置可绑定不同关键词。动态目标可用 after 指定必须在前序目标之后出现。控制器传递已验证行号、摘要和依赖引用，复核来源与顺序，不能据此证明材料本身真实。动态计划拒绝额外字段及越权目标。
+- 管理员可用 `POST /api/v1/spaces/{space_id}/workflow-graphs/publish` 发布 GRAPH，包含 workflow_id、name、goal、targets、graph，不含 source。版本为冻结快照摘要。GET 同级 workflow-graphs 列举版本。PUBLISHED_GRAPH 需要 workflow_id、version、request_id、source。审批图限具备管理权限的发起人。动态私有定义不进入发布目录。
+- 图首节点为入口，按正向拓扑顺序声明 nodes。每个节点含 key、kind、default。agent 节点指定 agent 别名，可设 approval。verify 节点不调用模型。fact 为目标别名，值为原文匹配行数。cases 按 value 严格类型相等匹配，未匹配走 default。边含 target，返回自身或前序必须声明正 back_limit。出口为 SUCCESS、WAIT_USER 或 INCOMPLETE，成功仍须满足所有冻结目标。visits 最大 12。
+- workflow_runs 拥有业务状态、checkpoint、deadline、lease、fence 和 revision，workflow_task_events 记录有序转移与原 Run 引用。子 Run 由 RunControl 接纳。只允许 core_router Native 配置，每次最多 1 模型请求，规划零工具，核验最多 1 次绑定原文的 task_evidence_line。无外部 Runtime、个人设备、Sandbox 或 MCP 派发。总期限 10 分钟，最多 12 次访问和 Run、1 次重规划、1 次非法计划纠正。可通过 limits 配置冻结 input_tokens、output_tokens、total_tokens 和 no_progress，默认 131072、24576、155648、3。每次预扣输入序列化字节数加 2048 及输出上限 2048，最终请求仍须符合可靠计数或绑定的字节上界。供应商完整报告按实际 Token 结算，否则保守占用，不推算费用。未接纳且封锁派发后才退还运行额度。等待不消耗无进展次数，版本更新不清零。
+
+动态任务按材料顺序采集首条匹配。多个独立候选会增加首条来源复核，后续证据同时匹配并更新既有目标时使旧引用与依赖闭包失效。顺序不符可改取符合顺序的行，引用错误可收窄到指定源行。重规划沿用原额度并保留历史计划、失效引用和独立成果。无可行路径、无进展或额度不足时停止。
+- 详情 `GET /api/v1/workspace/tasks/WORKFLOW/{task_id}` 的 loop 返回版本、证据引用和余额。追加 `/events?after_cursor=N` 按任务序号短连接补流，409 时刷新快照。产物为依托原 Run 已确认输出的文本摘要引用。任务操作 `POST /api/v1/spaces/{space_id}/task-loops/{task_id}/{action}` 需 request_id、revision、visit、digest。approve 和 reject 还需 binding，WAIT_USER 的 resume 需 supplement。cancel 先封锁新派发，未证实终止的 Run 继续对账。截止也向原 Run 请求取消，UNKNOWN 或 DEADLINE_UNKNOWN 保留预约，约每 30 秒按原 ID 重查。只有可信终态才结算，迟到产物仅记录在历史访问中，不恢复推进。
+- WorkflowService 周期扫描仅对账既有事实。无人登录时不发起新执行。LOGIN_REQUIRED 可由原发起人重新鉴权后继续。UNKNOWN 保留预约，DEADLINE 和 INCOMPLETE 通过 PAUSED 的 reason 表示。断开浏览器不取消任务。
