@@ -35,10 +35,18 @@ async def execution_grant(database, run_id, config, remote_name, *, write=False)
     submission = WorkspaceAgentSubmissionRow
     chat_session = WorkspaceChatSessionRow
     chat_turn = WorkspaceChatTurnRow
+    from core.persistence.models import WorkflowTaskEventRow as Event, WorkflowRunRow as Graph
     source = (
         select(submission.owner_user_id, submission.space_id, submission.tenant_id)
         .where(submission.run_id == run_id)
         .union(
+            select(Graph.owner_user_id, Graph.space_id, Graph.tenant_id)
+            .join(Event, Event.task_id == Graph.workflow_run_id)
+            .where(Event.platform_run_id == run_id, Event.kind == "RESERVED", Graph.mode == "graph",
+                   Graph.status == "RUNNING", ~Graph.cancel_requested, not write,
+                   Graph.checkpoint["pending"]["run_id"].astext == run_id,
+                   Event.facts["asset"]["allowed"].contains([config.tool_mapping_for(remote_name).local_name]),
+                   Event.facts["asset"]["tools"][config.tool_mapping_for(remote_name).local_name]["server"].astext == config.server_id),
             select(chat_session.owner_user_id, chat_session.space_id, chat_session.tenant_id)
             .join(chat_turn, chat_turn.session_id == chat_session.id)
             .where(chat_turn.run_id == run_id, chat_turn.rejected.is_(False))

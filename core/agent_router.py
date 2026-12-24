@@ -1710,6 +1710,19 @@ class AgentRouter:
         return self._parse_tool_call(planner_response)
 
     def _discover_run_tools(self, user_query, agent_id, run_context):
+        if hasattr(run_context, "asset_tools"):
+            selected = {}
+            for name in sorted(run_context.asset_tools):
+                for item in self.tool_discovery.discover_tools(name, agent_id, run_context):
+                    if item.descriptor.name != name:
+                        continue
+                    ref = run_context.asset_mcp.get(name)
+                    if ref and (getattr(item.adapter, "server_id", None) != ref["server"]
+                                or item.adapter.remote_name != ref["name"]
+                                or item.adapter._remote_schema_digest != ref["schema"]):
+                        raise ValueError("ASSET_TOOL_CHANGED")
+                    selected[name] = item
+            return tuple(selected.values())
         if getattr(run_context, "task_intent", None):
             if run_context.task_evidence is None:
                 return ()
@@ -1795,6 +1808,8 @@ class AgentRouter:
             snapshot = self.tool_discovery.create_tool_snapshot(
                 run_context.run_id, candidates, selection_query=user_query
             )
+        if hasattr(run_context, "asset_tools") and {r.descriptor.name for r in snapshot.registrations()} != run_context.asset_tools:
+            raise ValueError("ASSET_TOOL_UNAVAILABLE")
         run_context.attach_tool_resolution_snapshot(snapshot)
         return snapshot
 

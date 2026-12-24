@@ -86,7 +86,20 @@ async def workflow_claim_allowed(
         task_id = await session.scalar(select(WorkflowTaskEventRow.task_id).where(
             WorkflowTaskEventRow.platform_run_id == run_id))
         if task_id is not None:
-            from core.persistence.repositories.workflow_checkpoints import accept_native
+            from core.persistence.repositories.workflow_checkpoints import accept_native, current_catalog
+            if recovering and already_admitted and runtime_kind == "NATIVE" and request is None:
+                from core.persistence.models import RuntimeRunExecutionRow
+                root = await session.get(RuntimeRunExecutionRow, run_id)
+                parent = await session.get(WorkflowRunRow, task_id, with_for_update=True)
+                pending = parent.checkpoint.get("pending") or {}
+                event = await session.scalar(select(WorkflowTaskEventRow).filter_by(platform_run_id=run_id))
+                return bool(root and root.execution_policy == "durable-agent-loop.v2"
+                            and parent.mode == "graph" and not parent.checkpoint.get("mission_cycle")
+                            and parent.status == "RUNNING" and not parent.cancel_requested
+                            and pending.get("asset") and pending == event.facts
+                            and parent.checkpoint["cursor"] == pending["step"]
+                            and parent.checkpoint["step_assets"][pending["step"]] == pending["asset"]
+                            and await current_catalog(session, parent))
             return (runtime_kind == "NATIVE" and not already_admitted and not recovering
                     and request is not None and await accept_native(session, task_id, run_id, request))
         return not repair_only and (request is None or request.workflow_dispatch_token is None)

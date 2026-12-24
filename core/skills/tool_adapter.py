@@ -40,16 +40,23 @@ class SkillTool(ToolAdapter):
         try:
             if name not in identity:
                 raise ValueError("SKILL_NOT_VISIBLE")
-            skill = self.catalog.get(name)
-            relative = invocation.arguments.get("relative_path", "SKILL.md")
-            path = (skill.package_path / relative).resolve()
-            if Path(relative).is_absolute() or not path.is_relative_to(skill.package_path):
-                raise ValueError("SKILL_RESOURCE_DENIED")
-            key = path.relative_to(skill.package_path).as_posix()
-            expected = identity[name]["files"].get(key)
-            if expected is None:
-                raise ValueError("SKILL_RESOURCE_DENIED")
-            raw = path.read_bytes()
+            key = invocation.arguments.get("relative_path", "SKILL.md")
+            if hasattr(run, "asset_resources"):
+                expected = identity[name]["files"].get(key)
+                if not expected or key not in run.asset_resources[name]:
+                    raise ValueError("SKILL_RESOURCE_DENIED")
+                raw = run.asset_resources[name][key].encode()
+            else:
+                skill = self.catalog.get(name)
+                relative = invocation.arguments.get("relative_path", "SKILL.md")
+                path = (skill.package_path / relative).resolve()
+                if Path(relative).is_absolute() or not path.is_relative_to(skill.package_path):
+                    raise ValueError("SKILL_RESOURCE_DENIED")
+                key = path.relative_to(skill.package_path).as_posix()
+                expected = identity[name]["files"].get(key)
+                if expected is None:
+                    raise ValueError("SKILL_RESOURCE_DENIED")
+                raw = path.read_bytes()
             if sha256(raw).hexdigest() != expected:
                 raise ValueError("SKILL_CONTENT_CHANGED")
             content = raw.decode("utf-8")

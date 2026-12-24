@@ -82,6 +82,24 @@ class WorkspaceMcp:
                 continue
         return schemas
 
+    def asset_tool(self, principal, space, server, name):
+        from core.runtime.execution_aggregate import canonical_payload_digest as digest
+        config, grants = self._target(principal, space.id, server)
+        mapping = grants.get(name)
+        binding = (space.mcp_bindings or {}).get(server, {})
+        result = self.snapshot.result_for(server) if self.snapshot else None
+        descriptor = next((t for t in result.tools if t.remote_name == name), None) if result else None
+        deployment = config.asset_deployment(result.server_info_name, result.server_info_version) if result else None
+        if not deployment or deployment != binding.get("deployment") or not binding.get("revision"):
+            raise WorkspaceError("ASSET_DEPLOYMENT_DENIED", 403, "缺少可信部署身份或绑定已变化")
+        if (not descriptor or not mapping or not binding.get("enabled") or name not in binding["tools"]
+                or mapping.side_effect_kind != "NONE" or name in TASKMESH_WRITE_TOOLS):
+            raise WorkspaceError("ASSET_TOOL_DENIED", 403, "仅允许已绑定的受信只读工具")
+        return dict(server=server, name=name, local=mapping.local_name, binding=binding["revision"],
+                    endpoint=digest(config.endpoint), deployment=deployment,
+                    schema=descriptor.input_schema_digest, description=digest(descriptor.description),
+                    policy=digest([mapping.side_effect_kind, mapping.idempotency, list(mapping.risk_facts)]))
+
     async def list(self, principal, space_id):
         async with self.database.session() as session:
             access = await WorkspaceService.require_access_in_session(
@@ -146,7 +164,7 @@ class WorkspaceMcp:
             if binding is None:
                 bindings.pop(server_id, None)
             else:
-                _, granted = self._target(principal, space_id, server_id)
+                config, granted = self._target(principal, space_id, server_id)
                 if not binding.tools.issubset(granted):
                     raise AuthError(AUTHORIZATION_FORBIDDEN, 403)
                 if binding.enabled and not binding.tools:
@@ -154,6 +172,9 @@ class WorkspaceMcp:
                         "WORKSPACE_MCP_NO_TOOLS", 422, "启用服务前请至少选择一个工具。"
                     )
                 desired = {"enabled": binding.enabled, "tools": sorted(binding.tools)}
+                result = self.snapshot.result_for(server_id) if self.snapshot else None
+                if config.deployment_id and result:
+                    desired["deployment"] = config.asset_deployment(result.server_info_name, result.server_info_version)
                 previous = bindings.get(server_id, {})
                 if any(previous.get(key) != value for key, value in desired.items()):
                     bindings[server_id] = {**desired, "revision": uuid4().hex}

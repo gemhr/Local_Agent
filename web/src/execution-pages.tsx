@@ -361,7 +361,7 @@ type McpServer = {
   enabled: boolean
   bound: boolean
   status: string
-  tools: { name: string; local_name: string; enabled: boolean; approval_required: boolean; schema: object | null }[]
+  tools: { name: string; local_name: string; enabled: boolean; approval_required: boolean; side_effect?: boolean; schema: object | null }[]
 }
 
 function McpBindings(props: PageProps) {
@@ -580,8 +580,13 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
   const [graphVersion, setGraphVersion] = useState('')
   const published = graphs.data?.find(g => g.version === graphVersion)
   const loop = mode === 'DYNAMIC' || mode === 'GRAPH'
-  const targets = agents.filter(a => !a.personal_runtime && terms[a.id]?.trim()).map(a =>
-    ({ config_id: a.id, revision: a.revision, contains: terms[a.id].trim() }))
+  const publishedAssets = useQuery<Directory>(props, 'assets', loop)
+  const [restricted, setRestricted] = useState<Record<string,boolean>>({})
+  const availableTargets = [...agents.filter(a=>!a.personal_runtime).map(a=>({...a,version:undefined as AssetVersion|undefined})),
+    ...(publishedAssets.data?.versions ?? []).filter(v=>mode==='GRAPH' && v.kind==='AGENT' && v.snapshot.target===props.space.id)
+      .map(v=>({id:v.id,name:v.snapshot.name+' · 固定版本',revision:v.number,version:v}))]
+  const targets = availableTargets.filter(a => terms[a.id]?.trim()).map(a =>
+    ({ config_id: a.version?.asset_id ?? a.id, version_id:a.version?.id, revision: a.revision, contains: terms[a.id].trim() }))
   const key = useRef<{ payload: string; requestId: string } | undefined>(undefined)
   const [timeout, setTimeoutSeconds] = useState('')
   const { save, busy, error } = useMutation(props)
@@ -594,12 +599,13 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
   const textInstances = runtimes.filter(item => item.kind === runtime && item.purposes.includes('AGENT_TEXT'))
   const hasRuntime = (kind: string) => base?.runtime_kinds.includes(kind) &&
     runtimes.some(item => item.kind === kind && item.purposes.includes('AGENT_TEXT'))
-  const canSubmit = mode === 'PUBLISHED_GRAPH' ? !!published : loop ? targets.length >= 2 && targets.length <= 6 : mode === 'WORKFLOW' ? !!release && !release.legacy_target : !!base && (!configId || !!config) &&
+  const canSubmit = mode === 'PUBLISHED_GRAPH' ? !!published : loop ? (targets.length >= 2 || (mode === "GRAPH" && !!targets[0]?.version_id)) && targets.length <= 6 : mode === 'WORKFLOW' ? !!release && !release.legacy_target : !!base && (!configId || !!config) &&
     (!!personal || runtime === 'NATIVE' || textInstances.some(item => item.id === instanceId))
 
   const graph = mode === 'GRAPH' ? {
     visits: targets.length, nodes: targets.map((_, i) => ({
-      key: 'check' + i, kind: 'agent', agent: 'a' + (i + 1), approval: graphApproval && i === 0,
+      key: 'check' + i, kind: 'agent', agent: 'a' + (i + 1),
+      ...(targets[i].version_id && restricted[targets[i].version_id!] ? {tools:[]} : {}), approval: graphApproval && i === 0,
       default: {target: i + 1 === targets.length ? 'SUCCESS' : 'check' + (i + 1)}
     }))
   } : undefined
@@ -614,7 +620,7 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
     event.preventDefault()
     if (!canSubmit || busy || receipt || (mode === 'AGENT' && !personal && sandbox && runtime === 'NATIVE' && (readingFiles || fileError))) return
     const payload = mode === 'PUBLISHED_GRAPH' && published ? {kind: mode, workflow_id: published.workflow_id, version: graphVersion, source}
-      : loop ? {kind: mode, source, goal: input, targets, graph: graphApproval ? graph : undefined} : mode === 'WORKFLOW' && release && workflow ? {
+      : loop ? {kind: mode, source, goal: input, targets, graph: graphApproval || targets.some(t=>t.version_id) ? graph : undefined} : mode === 'WORKFLOW' && release && workflow ? {
       kind: mode, workflow_id: workflow.id, version: release.version,
       ...(release.requires_ci_input && { incident_id: incident.trim(), execution_id: execution.trim() }),
     } : {
@@ -683,11 +689,15 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
               onClick={publishGraph}>发布固定图（不含材料）</button>
           </>}
           <label>只读材料<textarea required rows={7} maxLength={4000} value={source} onChange={e => setSource(e.target.value)} /></label>
-          <p>为 2 至 6 个 Native Agent 分别填写关键词。每个 Agent 需引用包含该词的完整原文行。留空的 Agent 不参与。</p>
-          {agents.filter(a => !a.personal_runtime).map(a => <label key={a.id}>{a.name} · 修订 {a.revision}
+          <p>为 2 至 6 个 Native Agent 分别填写关键词，固定图也可以仅选一个正式版本。每个 Agent 需引用包含该词的完整原文行。留空的 Agent 不参与。</p>
+          {mode==='GRAPH' && <p>仅 Native 固定图。最近 50 项版本，未列出的版本不会替换已有引用。个人设备、写工具和外部 Runtime 不可用。</p>}
+          {availableTargets.map(a => <div key={a.id}><label>{a.name} · 修订 {a.revision}
             <input maxLength={120} value={terms[a.id] ?? ''} onChange={e => setTerms({...terms, [a.id]: e.target.value})} />
-          </label>)}
-          {agents.filter(a => !a.personal_runtime).length < 2 && <Link to={`/agents?space=${props.space.id}`}>请先配置两个 Native Agent</Link>}
+          </label>{a.version && <>
+            <small>{a.version.id} · Skill {Object.keys(a.version.snapshot.skills ?? {}).join('、') || '无'} · 只读 MCP {Object.keys(a.version.snapshot.tools ?? {}).join('、') || '无'}</small>
+            <label><input type="checkbox" checked={!!restricted[a.id]} onChange={e=>setRestricted({...restricted,[a.id]:e.target.checked})}/>本步骤禁用所有工具及 Skill</label>
+          </>}</div>)}
+          {availableTargets.length < 2 && !availableTargets[0]?.version && <Link to={`/agents?space=${props.space.id}`}>请先配置两个 Native Agent</Link>}
         </> : mode === 'AGENT' ? <>
           <div><label htmlFor="task-agent">选择 Agent</label><select id="task-agent" value={configId}
             onChange={event => { setConfigId(event.target.value); setRuntime('NATIVE') }}>
@@ -758,4 +768,87 @@ export function TasksPage(props: PageProps) {
       : <Loading error={catalog.error || agents.error || runtimes.error || workflows.error}
         retry={() => { catalog.reload(); agents.reload(); runtimes.reload(); workflows.reload() }} />}
   </>
+}
+
+
+type AssetVersion = {
+  id: string; asset_id: string; number: number; digest: string; kind: 'SKILL' | 'AGENT'
+  snapshot: {name: string; description?: string; content?: Record<string,string>; target?: string; skills?: object; tools?: object}
+}
+type Directory = { versions: AssetVersion[]; reviews: {id:string; state:string; candidate:AssetVersion; history:unknown}[] }
+
+export function AssetsPage({api, space}: PageProps) {
+  const personal = space.kind === 'PERSONAL'
+  const [teams, setTeams] = useState<Space[]>([])
+  const [team, setTeam] = useState('')
+  const [message, setMessage] = useState('')
+  const [run, setRun] = useState('')
+  const [input, setInput] = useState('')
+  const [editing, setEditing] = useState<AssetVersion>()
+  const [refresh, setRefresh] = useState(0)
+  const local = useQuery<Directory>({api,space}, 'assets')
+  const agents = useQuery<Agent[]>({api,space}, 'agents', personal)
+  const target = teams.find(t => t.id === team) ?? space
+  const deps = useQuery<Directory>({api,space:target}, 'assets?refresh='+refresh)
+  const tools = useQuery<{servers:McpServer[]}>({api,space:target}, 'mcp-servers', personal)
+  const {busy,error,save} = useMutation({api,space})
+  const publish = useMutation({api,space:target})
+  useEffect(() => {
+    const c = new AbortController()
+    api.spaces(c.signal).then(rows => setTeams(rows.filter(t => t.kind === 'TEAM')), e => setMessage(errorText(e)))
+    return () => c.abort()
+  }, [api])
+  function done() { local.reload(); setRefresh(x => x+1); setMessage('已保存，版本列表已刷新') }
+  const content = editing?.snapshot.content
+  return <section className="panel">
+    <h2>资产发布</h2>
+    <p role="status">{error || publish.error || local.error || deps.error || tools.error || message}</p>
+    {personal && <>
+      <form key={editing?.id ?? 'new'} onSubmit={e => {
+        e.preventDefault()
+        const f = new FormData(e.currentTarget)
+        let references
+        try { references = JSON.parse(String(f.get('references'))) } catch { setMessage('请检查引用文件 JSON'); return }
+        void save('assets','POST',{...Object.fromEntries(f), references, asset_id:editing?.asset_id, expected_revision:editing?.number}, done)
+      }}>
+        <h3>Skill 文本版本</h3>
+        <label>Skill 标识<input required name="name" defaultValue={editing?.snapshot.name}/></label>
+        <label>简述<input required name="description" defaultValue={editing?.snapshot.description}/></label>
+        <label>方法正文<textarea required name="body" defaultValue={content?.['SKILL.md'].split('\n---\n').slice(1).join('\n---\n')}/></label>
+        <label>引用文件 JSON（references/文件名.md → 正文）<textarea name="references" defaultValue={JSON.stringify(Object.fromEntries(Object.entries(content ?? {}).filter(([k])=>k!=='SKILL.md')))}/></label>
+        <button className="button primary" disabled={busy}>保存 Skill 版本</button>
+        {editing && <button type="button" onClick={()=>setEditing(undefined)}>退出编辑</button>}
+      </form>
+      <label>依赖和发布目标<select value={team} onChange={e=>setTeam(e.target.value)}><option value="">本人调试</option>
+        {teams.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select></label>
+      <form key={team} onSubmit={e=>{
+        e.preventDefault()
+        const f=new FormData(e.currentTarget)
+        const agent=agents.data?.find(a=>a.id===f.get('agent'))
+        if(agent) void save('assets','POST',{config_id:agent.id, expected_revision:agent.revision, target_space:team||null,
+          skills:f.getAll('skills'), tools:f.getAll('tools').map(x=>JSON.parse(String(x)))},done)
+      }}>
+        <h3>固定 Native Agent</h3>
+        <label>个人草稿<select required name="agent">{agents.data?.filter(a=>!a.personal_runtime && a.base_agent_id==='core_router').map(a=><option key={a.id} value={a.id}>{a.name} · r{a.revision}</option>)}</select></label>
+        {deps.data?.versions.filter(v=>v.kind==='SKILL').map(v=><label key={v.id}><input type="checkbox" name="skills" value={v.id}/>{v.snapshot.name} v{v.number}</label>)}
+        {tools.data?.servers.filter(s=>s.enabled).map(s=>s.tools.filter(t=>t.enabled && t.schema && !t.side_effect).map(t=>
+          <label key={s.id+t.name}><input type="checkbox" name="tools" value={JSON.stringify([s.id,t.name])}/>{s.id} / {t.name}</label>))}
+        <button className="button primary" disabled={busy}>冻结 Agent 版本</button>
+      </form>
+    </>}
+    <h3>版本与依赖</h3>
+    <label>运行输入<textarea value={input} onChange={e=>setInput(e.target.value)}/></label>
+    {run && <Link to={taskHref('AGENT',run,space.id)}>查看任务详情</Link>}
+    {local.data?.versions.map(v=><article key={v.id}>
+      <details><summary>{v.kind} · {v.snapshot.name} v{v.number}</summary><pre>{JSON.stringify(v,null,2)}</pre></details>
+      {personal && v.kind==='SKILL' && <button onClick={()=>setEditing(v)}>编辑新版本</button>}
+      {personal && team && (!v.snapshot.target || v.snapshot.target===team) && <button disabled={publish.busy} onClick={()=>void publish.save('publications','POST',{candidate:v.id,request_id:crypto.randomUUID()},()=>setMessage('已提交团队审核'))}>提交团队审核</button>}
+      {v.snapshot.target===space.id && <button disabled={busy || !input.trim()} onClick={()=>void save<TaskReceipt>('tasks','POST',{kind:'AGENT',request_id:crypto.randomUUID(),asset_version:v.id,input,runtime_kind:'NATIVE'},r=>setRun(r.run_id!))}>运行此版本</button>}
+    </article>)}
+    {local.data?.reviews.map(r=><article key={r.id}>
+      <details><summary>审核 · {r.candidate.snapshot.name} · {r.state}</summary><pre>{JSON.stringify(r,null,2)}</pre></details>
+      {(r.state==='PENDING_REVIEW'?['approve','reject']:r.state==='PUBLISHED'?['revoke']:[]).map(action=>
+        <button disabled={busy} key={action} onClick={()=>void save('publications/'+r.id+'/'+action,'POST',{},done)}>{action==='approve'?'批准发布':action==='reject'?'拒绝':'撤销'}</button>)}
+    </article>)}
+  </section>
 }

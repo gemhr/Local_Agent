@@ -588,7 +588,7 @@ class StdioMcpClient:
     def _bounded_server_info(value: object) -> str:
         if not isinstance(value, str):
             return ""
-        return value.replace("\x00", "")[:SERVER_INFO_TEXT_MAX_CHARS]
+        return "" if "\x00" in value else value[:SERVER_INFO_TEXT_MAX_CHARS]
 
     def _break(self, error: McpBoundaryError) -> None:
         if self._broken:

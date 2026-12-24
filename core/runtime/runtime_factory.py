@@ -1066,6 +1066,8 @@ class CoordinatedRuntimeFactory:
         definition = self._agent_registry.resolve(agent_id).definition
         selected_policy = (getattr(rehydrated_root, "execution_policy", None)
                            or execution_policy or definition.business_options.get("execution_policy", "fixed-plan.v1"))
+        if workflow_dispatch_token and workflow_dispatch_token.startswith("task:") and ":asset:" in workflow_dispatch_token:
+            ordinary_chat = True
         if (rehydrated_root is None and execution_policy is None and ordinary_chat
                 and self._workspace_chat_durable_loop):
             selected_policy = LOOP_POLICY_V2
@@ -1087,14 +1089,16 @@ class CoordinatedRuntimeFactory:
         if selected_policy not in {"fixed-plan.v1", LOOP_POLICY, LOOP_POLICY_V2}:
             raise ValueError("unsupported execution policy")
         if workflow_dispatch_token and workflow_dispatch_token.startswith("task:"):
-            if agent_id != "core_router" or selected_policy != "fixed-plan.v1" or rehydrated_root:
+            asset_step = ":asset:" in workflow_dispatch_token
+            if agent_id != "core_router" or selected_policy != (LOOP_POLICY_V2 if asset_step else "fixed-plan.v1") or rehydrated_root:
                 raise ValueError("TASK_RUNTIME_DENIED")
             persist = False
             static_plan = self._router.build_single_agent_plan(agent_id, query)
             from core.persistence.repositories.workflow_checkpoints import token_envelope
-            bounds = token_envelope(query)
-            tool_limit = int(workflow_dispatch_token.endswith(":1"))
-            budget = RunBudget(max_model_calls=1, max_remote_model_calls=1, max_tool_calls=tool_limit,
+            bounds = token_envelope(query, asset_step)
+            tool_limit = int(workflow_dispatch_token.rsplit(":", 1)[1])
+            model_limit = 5 if asset_step else 1
+            budget = RunBudget(max_model_calls=model_limit, max_remote_model_calls=model_limit, max_tool_calls=tool_limit,
                                max_input_tokens=bounds["input_tokens"], max_output_tokens=bounds["output_tokens"],
                                max_total_tokens=bounds["total_tokens"],
                                max_retries=0, max_concurrency=1, max_step_starts=1,
@@ -1219,7 +1223,9 @@ class CoordinatedRuntimeFactory:
                 lambda: durable_control.assert_current(durable_lease)
             )
             run_context.attach_durable_lease(durable_lease)
-            if workflow_dispatch_token and workflow_dispatch_token.startswith("task:"):
+            if workflow_dispatch_token and ":asset:" in workflow_dispatch_token:
+                run_context.workflow_asset = True
+            elif workflow_dispatch_token and workflow_dispatch_token.startswith("task:"):
                 import json
                 run_context.task_intent = workflow_dispatch_token.split(":")[1]
                 if ":mission:" in workflow_dispatch_token:
@@ -1231,6 +1237,14 @@ class CoordinatedRuntimeFactory:
             )
             if repository is not None:
                 run_context.attach_execution_repository(repository)
+            if repository and hasattr(self._router, "workspace_mcp"):
+                from core.workspace.assets import bind_run
+                run_context.recovering_asset_candidate = rehydrated_root is not None and selected_policy == LOOP_POLICY_V2
+                await bind_run(repository.database, run_context, self._router.workspace_mcp)
+                if hasattr(run_context, "asset_guard") and selected_policy != LOOP_POLICY_V2:
+                    raise ValueError("ASSET_REQUIRES_DURABLE_LOOP")
+            if getattr(run_context, "workflow_asset", False) and not hasattr(run_context, "asset_guard"):
+                raise ValueError("TASK_ASSET_UNBOUND")
             from core.persistence.repositories.agent_quality import AgentQualityReceiptRepository
             quality_receipt = await AgentQualityReceiptRepository(repository.database).read(run_context.run_id) if repository else None
             run_context.enable_synthesis_budget = (

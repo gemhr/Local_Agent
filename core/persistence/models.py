@@ -24,6 +24,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
+    func,
     Boolean,
     BigInteger,
     CHAR,
@@ -733,6 +734,60 @@ class WorkspaceAgentRow(PersistenceBase):
     instructions: Mapped[str] = mapped_column(Text)
     personal_runtime: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     revision: Mapped[int] = mapped_column(Integer)
+
+
+class WorkspaceAssetVersionRow(PersistenceBase):
+    __tablename__ = "workspace_asset_versions"
+    __table_args__ = (
+        ForeignKeyConstraint(("space_id", "tenant_id"), ("spaces.id", "spaces.tenant_id")),
+        ForeignKeyConstraint(("owner_user_id", "tenant_id"), ("users.id", "users.tenant_id")),
+        UniqueConstraint("space_id", "kind", "asset_id", "number"),
+        UniqueConstraint("id", "tenant_id", "kind"),
+        ForeignKeyConstraint(("source_id", "tenant_id", "kind"),
+                             ("workspace_asset_versions.id", "workspace_asset_versions.tenant_id", "workspace_asset_versions.kind")),
+        CheckConstraint("kind IN ('AGENT','SKILL') AND number > 0"),
+    )
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64))
+    space_id: Mapped[UUID] = mapped_column(Uuid)
+    owner_user_id: Mapped[UUID] = mapped_column(Uuid)
+    asset_id: Mapped[UUID] = mapped_column(Uuid)
+    kind: Mapped[str] = mapped_column(String(8))
+    number: Mapped[int] = mapped_column(Integer)
+    source_id: Mapped[UUID | None] = mapped_column(Uuid)
+    snapshot: Mapped[dict] = mapped_column(JSONB)
+    digest: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class WorkspacePublicationRow(PersistenceBase):
+    __tablename__ = "workspace_asset_publications"
+    __table_args__ = (
+        ForeignKeyConstraint(("space_id", "tenant_id"), ("spaces.id", "spaces.tenant_id")),
+        ForeignKeyConstraint(("applicant", "tenant_id"), ("users.id", "users.tenant_id")),
+        ForeignKeyConstraint(("reviewer", "tenant_id"), ("users.id", "users.tenant_id")),
+        ForeignKeyConstraint(("candidate", "tenant_id", "kind"),
+                             ("workspace_asset_versions.id", "workspace_asset_versions.tenant_id", "workspace_asset_versions.kind")),
+        ForeignKeyConstraint(("published", "tenant_id", "kind"),
+                             ("workspace_asset_versions.id", "workspace_asset_versions.tenant_id", "workspace_asset_versions.kind")),
+        UniqueConstraint("applicant", "request_id"),
+        UniqueConstraint("published"),
+        CheckConstraint("reviewer IS NULL OR reviewer <> applicant"),
+        CheckConstraint("state IN ('PENDING_REVIEW','REJECTED','PUBLISHED','REVOKED') AND "
+                        "(state='PENDING_REVIEW')=(reviewer IS NULL) AND "
+                        "(state IN ('PUBLISHED','REVOKED'))=(published IS NOT NULL)"),
+    )
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64))
+    space_id: Mapped[UUID] = mapped_column(Uuid)
+    kind: Mapped[str] = mapped_column(String(8))
+    request_id: Mapped[UUID] = mapped_column(Uuid)
+    candidate: Mapped[UUID] = mapped_column(Uuid)
+    applicant: Mapped[UUID] = mapped_column(Uuid)
+    reviewer: Mapped[UUID | None] = mapped_column(Uuid)
+    published: Mapped[UUID | None] = mapped_column(Uuid)
+    state: Mapped[str] = mapped_column(String(24))
+    history: Mapped[list] = mapped_column(JSONB)
 
 
 class WorkspaceWorkflowRow(PersistenceBase):
@@ -2036,6 +2091,8 @@ CANONICAL_TABLES = (
     "space_members",
     "spaces",
     "workspace_agents",
+    "workspace_asset_versions",
+    "workspace_asset_publications",
     "workspace_workflows",
     "workspace_agent_submissions",
     "workspace_runtime_bindings",

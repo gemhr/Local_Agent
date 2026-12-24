@@ -31,10 +31,11 @@ class Node(Contract):
     cases: list[Case] = Field(default_factory=list, max_length=32)
     default: Edge
     approval: bool = False
+    tools: list[str] | None = Field(default=None, max_length=34, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def validate_node(self):
-        if ((self.kind == "agent") != (self.agent is not None) or bool(self.cases) != bool(self.fact)
+        if ((self.kind != "agent" and self.tools is not None) or (self.kind == "agent") != (self.agent is not None) or bool(self.cases) != bool(self.fact)
                 or (self.approval and self.kind != "agent")):
             raise ValueError("INVALID_NODE")
         if len({(type(c.value), c.value) for c in self.cases}) != len(self.cases):

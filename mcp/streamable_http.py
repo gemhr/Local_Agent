@@ -58,6 +58,14 @@ class StreamableHttpDiscoveryClient(StdioMcpClient):
                 run_context, self._server_config, remote_name
             )
 
+            guard = getattr(run_context, "asset_guard", None)
+            expected = None
+            if guard:
+                expected = next((v for v in run_context.asset_mcp.values()
+                                 if v["server"] == self._server_config.server_id and v["name"] == remote_name), None)
+                if not expected or expected["schema"] != schema_digest:
+                    raise McpProtocolError("remote_asset_unbound")
+
             async def check_current_grant():
                 current = await execution_credentials(
                     run_context, self._server_config, remote_name
@@ -65,17 +73,20 @@ class StreamableHttpDiscoveryClient(StdioMcpClient):
                 if current != refs:
                     raise McpProtocolError("remote_execution_grant_changed")
 
+                if guard:
+                    await guard(expected["local"])
+
             return await self._call_authorized(
                 remote_name,
                 schema_digest,
                 arguments,
                 refs,
                 timeout,
-                before_call=check_current_grant,
+                before_call=check_current_grant, expected=expected,
             )
 
     async def _call_authorized(
-        self, remote_name, schema_digest, arguments, refs, timeout, *, before_call=None
+        self, remote_name, schema_digest, arguments, refs, timeout, *, before_call=None, expected=None
     ):
         if not self._server_config.enabled or self.closed or self.broken:
             raise McpTransportClosedError("remote_server_unavailable")
@@ -93,10 +104,17 @@ class StreamableHttpDiscoveryClient(StdioMcpClient):
                     or info.server_version != cfg.taskmesh_version
                 ):
                     raise McpProtocolError("taskmesh_version_changed")
+                if expected is not None:
+                    from core.runtime.execution_aggregate import canonical_payload_digest
+                    identity = cfg.asset_deployment(info.server_name, info.server_version)
+                    if (not identity or identity != expected.get("deployment")
+                            or expected.get("endpoint") != canonical_payload_digest(cfg.endpoint)):
+                        raise McpProtocolError("remote_deployment_changed")
                 descriptors = await client.list_tools()
                 if not any(
                     d.remote_name == remote_name
                     and d.input_schema_digest == schema_digest
+                    and (not expected or canonical_payload_digest(d.description) == expected["description"])
                     for d in descriptors
                 ):
                     raise McpProtocolError("remote_tool_schema_changed")

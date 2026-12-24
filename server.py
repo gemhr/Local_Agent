@@ -1352,7 +1352,7 @@ async def lifespan(app: FastAPI):
     chat_skills = settings.workspace_chat_skills
     for name in chat_skills:
         skill_catalog.get(name)
-    if chat_skills:
+    if chat_skills or settings.workspace_chat_durable_loop:
         for name in ("load_skill", "read_skill_resource"):
             permission_seed[name] = permission_seed.get(name, frozenset()) | {"core_router"}
     for policy in mcp_policies:
@@ -1446,6 +1446,7 @@ async def lifespan(app: FastAPI):
         ),
     )
     router.skill_catalog = skill_catalog
+    router.workspace_mcp = app.state.workspace_mcp
     if sandbox_tools_enabled:
         router.tool_execution_service.attempt_executor.backend_resolver = ToolExecutionBackendResolver(
             checkpointed_backend=CheckpointedExecutionBackend(sandbox_manager),
@@ -1815,6 +1816,8 @@ async def lifespan(app: FastAPI):
             ci_status=app.state.ci_status_service, ci_investigation=app.state.ci_investigation_service,
         )
         workflow_service.start_recovery()
+    if workflow_service is not None:
+        workflow_service.workspace_mcp = app.state.workspace_mcp
     app.state.workflow_service = workflow_service
     app.state.workspace_configuration = WorkspaceConfiguration(
         persistence_database, agent_application_service, workflow_service, compiled_agent_catalog.workflows,
@@ -1837,6 +1840,7 @@ async def lifespan(app: FastAPI):
         sandbox_manager if sandbox_tools_enabled else None,
         personal_dispatch=app.state.personal_runtime_dispatch,
     )
+    app.state.workspace_tasks.workspace_mcp = app.state.workspace_mcp
     app.state.client_event_feed = runtime_services.client_event_feed
     from core.incidents.baseband_quality import load_configuration as load_baseband_quality
     app.state.baseband_quality_configuration = load_baseband_quality(settings.baseband_quality_configuration_path)

@@ -9,6 +9,7 @@ from core.workspace.contracts import AgentConfig, AgentTask, AgentUpdate, TaskLa
 from core.workspace.contracts import RuntimeBind, RuntimeEdit, EvidenceTask, TaskCommand
 from core.workspace.contracts import GraphPublication, PublishedGraphTask
 from core.workspace.http import Actor
+from core.workspace import assets
 from mcp.workspace import WorkspaceMcpBinding
 
 router = APIRouter(prefix="/spaces/{space_id}", tags=["workspace execution"])
@@ -158,3 +159,40 @@ async def task_command(space_id: UUID, key: UUID, action: Literal["resume", "can
                        payload: TaskCommand, principal: Actor, request: Request):
     from core.agent_platform.task_loop import command
     return await command(request.app.state.workspace_tasks.workflow, principal, space_id, str(key), action, payload)
+
+
+@router.get("/assets")
+async def versions(space_id: UUID, principal: Actor, request: Request):
+    from sqlalchemy import select
+    async with request.app.state.workspace_configuration.database.session() as s:
+        access = await assets.WorkspaceService.require_access_in_session(s, principal, space_id)
+        query = select(assets.Version).filter_by(space_id=space_id)
+        if access.space.kind == "TEAM":
+            query = query.join(assets.Review, assets.Review.published == assets.Version.id).where(
+                assets.Review.state == "PUBLISHED")
+        versions = [assets.view(v) for v in await s.scalars(query.order_by(assets.Version.created_at.desc()).limit(50))]
+        reviews = []
+        if access.can_manage_members:
+            for r in await s.scalars(select(assets.Review).filter_by(space_id=space_id)):
+                reviews.append(dict(id=r.id, state=r.state, history=r.history, published=r.published,
+                                    candidate=assets.view(await s.get(assets.Version, r.candidate))))
+        return dict(versions=versions, reviews=reviews)
+
+
+@router.post("/assets")
+async def freeze_asset(space_id: UUID, principal: Actor, request: Request, body: assets.SkillInput | assets.AgentFreeze):
+    state = request.app.state
+    return await assets.freeze(state.workspace_configuration, state.workspace_mcp, principal, space_id, body)
+
+
+@router.post("/publications")
+async def submit_asset(space_id: UUID, principal: Actor, request: Request, body: assets.Submit):
+    state = request.app.state
+    return await assets.submit(state.workspace_configuration, state.workspace_mcp, principal, space_id, body)
+
+
+@router.post("/publications/{key}/{action}")
+async def review_asset(space_id: UUID, key: UUID, action: Literal["approve", "reject", "revoke"],
+                       principal: Actor, request: Request):
+    state = request.app.state
+    return await assets.decide(state.workspace_configuration, state.workspace_mcp, principal, space_id, key, action)

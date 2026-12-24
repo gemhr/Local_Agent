@@ -7,7 +7,7 @@ import {
 } from 'lucide-react'
 import { errorText, type Principal, type Space, WorkspaceApi } from './api'
 import { Banner, SpaceIdentity, SpacesPage } from './spaces'
-import { AgentsPage, RuntimePage, TasksPage, WorkflowsPage } from './execution-pages'
+import { AssetsPage, AgentsPage, RuntimePage, TasksPage, WorkflowsPage } from './execution-pages'
 import { ApprovalCenter, HomeActivity, TaskBoard, TaskDetailPage } from './observation-pages'
 import { ChatPage } from './chat-page'
 import { EvaluationPage } from './evaluation-page'
@@ -168,6 +168,7 @@ function Workspace({ session, onLogout }: { session: Session; onLogout: () => vo
         {selected?.kind === 'PERSONAL' && <NavLink to={`/missions${search}`}><Activity size={18} /><span>长期任务</span></NavLink>}
         <NavLink to={`/tasks${search}`} end><ListTodo size={18} /> <span>我的任务</span></NavLink>
         <NavLink to={`/approvals${search}`}><ClipboardCheck size={18} /> <span>审批中心</span></NavLink>
+        <NavLink to={`/assets${search}`}><Bot size={18} /> <span>资产发布</span></NavLink>
         <NavLink to={`/agents${search}`}><Bot size={18} /> <span>Agent</span></NavLink>
         <NavLink to={`/workflows${search}`}><Workflow size={18} /> <span>Workflow</span></NavLink>
         <NavLink to={`/runtime${search}`}><Activity size={18} /> <span>Runtime</span></NavLink>
@@ -205,6 +206,7 @@ function Workspace({ session, onLogout }: { session: Session; onLogout: () => vo
               </>} />
               <Route path="/spaces" element={<SpacesPage api={session.api} principal={principal} spaces={spaces}
                 selected={selected} onSelect={choose} onCreated={created} onAccessLost={accessLost} onIdentityMutation={reload} />} />
+              <Route path="/assets" element={<AssetsPage key={selected.id} api={session.api} space={selected} />} />
               <Route path="/agents" element={<AgentsPage key={selected.id} api={session.api} space={selected} />} />
               <Route path="/workflows" element={<WorkflowsPage key={selected.id} api={session.api} space={selected} />} />
               <Route path="/runtime" element={<RuntimePage key={selected.id} api={session.api} space={selected} />} />

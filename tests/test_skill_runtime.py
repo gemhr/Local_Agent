@@ -132,7 +132,10 @@ async def test_committed_skill_and_reference_reach_next_request(clean_database, 
             assistant_message={"role":"assistant", "content":None,"tool_calls":[{"id":name,"type":"function","function":{"name":name,"arguments":raw}}]})
     model = Provider([call("load_skill", {"name":"ci-failure-investigation"}), call("read_skill_resource", {"name":"ci-failure-investigation","relative_path":"references/failure-evidence-guide.md"}),
         call("ci_get_execution_context", {}), lambda messages: call("ci_read_execution_evidence", {"evidence_id":json.loads(json.loads([m for m in messages if m.get("role")=="tool"][-1]["content"])["content"])["evidence"][0]["evidence_id"]}),
-        ModelAdapterResponse("controlled final", finish_reason="stop", tool_call_count=0)])
+        ModelAdapterResponse(json.dumps(dict(schema_version="ci-diagnosis.v1", kind="REPORT",
+            incident_id="controlled", diagnosis_status="INSUFFICIENT_EVIDENCE", failure_stage="UNKNOWN",
+            root_cause_hypothesis="尚未确定", supporting_evidence=[], uncertainties=["缺少环境证据"],
+            recommended_checks=["核验环境"], recommended_owner_role="UNKNOWN")), finish_reason="stop", tool_call_count=0)])
     await run_case(clean_database, tmp_path, model)
 
 

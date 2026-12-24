@@ -44,15 +44,15 @@ type SandboxStatus = {
 }
 type Detail = Task & {
   loop?: { mode: string; revision: number; digest: string; deadline: string; visit: number; version: number
-    goal: string; totals: Record<string, number>; pending?: {reserved: Record<string, number>}
+    goal: string; totals: Record<string, number>; pending?: {reserved: Record<string, number>; run_id:string; asset?:{id:string;allowed:string[]}}
     no_progress: number; progress_limit: number
     binding?: string; cursor?: string; remaining: Record<string, number>
     plans: {version: number; reason: string; definition: {steps?: {key:string; goal:string; agent:string}[]; nodes?: {key:string; kind:string; agent?:string}[]}}[]
     events: {sequence:number; kind:string; visit?:number; step?:string; run_id?:string
-      settlement?: {usage:Record<string, number>; token_source:string; outcome:string; evidence_refs:{kind:string;digest:string;run_id:string}[]}
+      settlement?: {usage:Record<string, number>; token_source:string; outcome:string; evidence_refs:{kind:string;digest:string;run_id:string;operation_id?:string;tool?:string}[]}
       review?: {identity:string; accepted:boolean}}[]
     completed: Record<string, {run_id:string; digest:string; tool?:string; operation_id?:string}> }
-  result?: Result; configuration_revision?: number; runtime_instance_id?: string; input_digest?: string
+  asset?: object; result?: Result; configuration_revision?: number; runtime_instance_id?: string; input_digest?: string
   resource_status?: string; cancel_reason?: string; cancel_state?: string; binding_revision?: number
   sandbox?: SandboxStatus
   workflow?: {
@@ -329,7 +329,7 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
     : <p className="panel state" role="status">正在读取任务详情…</p>
 
   const current = wf?.steps.find(step => step.step_id === wf.current_step)
-  const observed = current?.platform_run_id ?? wf?.steps.find(step => step.platform_run_id)?.platform_run_id
+  const observed = loop?.pending?.run_id ?? current?.platform_run_id ?? wf?.steps.find(step => step.platform_run_id)?.platform_run_id
   const eventRunId = kind === 'AGENT' ? task.task_id : selectedRun ?? observed
   const live = ['RUNNING', 'CANCELLING', 'WAITING_APPROVAL'].includes(task.status) && (!wf || eventRunId === observed)
   const sandboxLabels: Record<string, string> = {
@@ -350,6 +350,7 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
         {loop && <section className="panel">
           <h2>计划 v{loop.version} · 已访问 {loop.visit} 次</h2>
           <p>冻结目标 · {loop.goal}</p>
+          {loop.pending?.asset && <p>步骤版本 {loop.pending.asset.id} · 允许 {loop.pending.asset.allowed.join('、')}</p>}
           <p>截止 {stamp(loop.deadline)} · 连续无进展 {loop.no_progress} / {loop.progress_limit}</p>
           {task.reason && <p role="status">当前原因 · {task.reason}</p>}
           <details open><summary>任务额度 · 剩余 / 上限</summary>
@@ -367,7 +368,7 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
           {loop.events.map(e => e.settlement ? <details key={e.sequence}>
             <summary>#{e.visit} {e.settlement.outcome} · Token {e.settlement.usage.total_tokens} · {e.settlement.token_source}</summary>
             <p>输入 {e.settlement.usage.input_tokens} · 输出 {e.settlement.usage.output_tokens}</p>
-            {e.settlement.evidence_refs.map(ref => <p className="identifier" key={ref.kind}>{ref.kind} · {ref.run_id} · {ref.digest}</p>)}
+            {e.settlement.evidence_refs.map(ref => <p className="identifier" key={ref.operation_id ?? ref.kind}>{ref.tool ?? ref.kind} · {ref.run_id} · {ref.operation_id} · {ref.digest}</p>)}
           </details> : e.review && <p key={e.sequence}>#{e.visit} {e.review.identity} · {e.review.accepted ? '通过' : '未通过'}</p>)}
           <h3>已核验证据</h3>
           {Object.entries(loop.completed).map(([k,v]) => <div key={v.run_id}>
@@ -481,7 +482,7 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
         </li>)}</ol> : !loop && <section className="panel"><ResultPanel result={task.result} /></section>}
         {selectedRun && <button className="button secondary" onClick={() => setSelectedRun(undefined)}>跟踪当前步骤</button>}
         {eventRunId && <RunEvents key={eventRunId} api={api} runId={eventRunId} active={live}
-          approvals={!!task.sandbox} onRevoked={query.clear} />}
+          approvals={!!task.sandbox || !!task.asset || (!!loop?.pending?.asset && eventRunId===observed)} onRevoked={query.clear} />}
       </div>
       <aside className="panel task-meta">
         <header className="panel-heading"><Clock3 size={18} /><h2>执行信息</h2></header>
@@ -502,7 +503,8 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
             UNKNOWN: '终止待确认', UNSUPPORTED: '原 Host 已失联，不支持远程终止',
           } as Record<string, string>)[task.cancel_state] ?? task.cancel_state}</dd></div>}
           {task.configuration_revision && <div><dt>配置修订</dt><dd>{task.configuration_revision}</dd></div>}
-          {task.input_digest && <div><dt>输入摘要</dt><dd className="identifier">{task.input_digest}</dd></div>}
+          {task.asset && <details><summary>运行资产版本与有效依赖</summary><pre>{JSON.stringify(task.asset,null,2)}</pre></details>}
+        {task.input_digest && <div><dt>输入摘要</dt><dd className="identifier">{task.input_digest}</dd></div>}
           <div><dt>创建</dt><dd>{stamp(task.created_at)}</dd></div>
           <div><dt>开始</dt><dd>{stamp(task.started_at)}</dd></div>
           <div><dt>结束</dt><dd>{stamp(task.ended_at)}</dd></div>

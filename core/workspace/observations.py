@@ -187,6 +187,12 @@ async def task_detail(database, application, workflow, authorization, principal,
     async with database.session() as session:
         submission = await session.get(Agent, task_id)
         config = submission.configuration
+        if "asset" in config:
+            from core.persistence.models import DurableToolInvocationRow as Tool
+            tools = list(await session.scalars(select(Tool).filter_by(run_id=task_id).order_by(Tool.created_at)))
+            task["asset"] = dict(config["asset"], calls=[
+                dict(tool=t.tool_name, invocation_id=t.invocation_id, approval_id=t.approval_id,
+                     state=t.state, result_digest=t.committed_result_digest) for t in tools])
         task.update(
             configuration_revision=(config.get("agent_config") or {}).get("revision"),
             runtime_instance_id=config.get("runtime_instance_id"), input_digest=config.get("input_digest"),
@@ -204,7 +210,48 @@ async def task_detail(database, application, workflow, authorization, principal,
                     binding_revision=operation.binding_revision,
                 )
     task["result"] = await run_result(database, application, task_id, kind=task["runtime_kind"])
+    if "asset" in task:
+        task["asset"]["investigation"] = investigation(task_id, task["result"], config["asset"]["tools"], tools)
     return task
+
+
+def investigation(run_id, result, grants, tools):
+    """仅将与同一 Run 的完整受权工具回执逐字段相符的调查结果标为已核实。"""
+    import json
+    from core.runtime.tool_contract import canonical_json_digest
+
+    if result["availability"] != "CONFIRMED":
+        return None
+    text = result["output"].strip()
+    if text.startswith("```json") and text.endswith("```"):
+        text = text[7:-3].strip()
+    try:
+        facts = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(facts, dict) or set(facts) != {"job_id", "case_id", "failure", "evidence_id"}:
+        return None
+    if not all(isinstance(v, str) and v.strip() for k, v in facts.items() if k != "job_id"):
+        return None
+    if type(facts["job_id"]) not in (int, str) or not facts["job_id"]:
+        return None
+    for tool in tools:
+        payload = tool.committed_result or {}
+        if (tool.run_id != run_id or tool.state != "COMMITTED" or tool.tool_name not in grants
+                or payload.get("status") != "SUCCEEDED" or payload.get("tool_name") != tool.tool_name
+                or payload.get("invocation_id") != tool.invocation_id
+                or canonical_json_digest(payload) != tool.committed_result_digest):
+            continue
+        output = payload.get("output") or {}
+        if not isinstance(output, dict) or output.get("truncated") is not False:
+            continue
+        try:
+            source = json.loads(output["content"])
+        except (KeyError, TypeError, ValueError, RecursionError):
+            continue
+        if source == facts and type(source["job_id"]) is type(facts["job_id"]):
+            return dict(facts=facts, operation_id=tool.invocation_id, source_digest=tool.committed_result_digest)
+    return None
 
 
 async def approval_page(database, principal, *, space_id, status, offset, limit):

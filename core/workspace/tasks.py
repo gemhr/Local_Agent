@@ -149,7 +149,7 @@ class WorkspaceTasks:
             options = {}
             if configuration.get("sandbox"):
                 options["sandbox_task"] = True
-            if evaluation is not None:
+            if evaluation is not None or payload.asset_version:
                 options["ordinary_chat"] = True
             if "runtime_target_id" in configuration:
                 options["before_dispatch"] = partial(
@@ -203,7 +203,17 @@ class WorkspaceTasks:
         if kind != payload.runtime_kind or (kind == "DSH" and binding is None and not personal):
             raise AgentApplicationError("RUNTIME_INSTANCE_UNAVAILABLE", "Runtime 实例不可用于此工作台任务")
         snapshot = {"runtime_kind": kind, "runtime_instance_id": payload.runtime_instance_id}
-        if config is not None:
+        if payload.asset_version:
+            from core.workspace import assets
+            space = (await WorkspaceService.require_access_in_session(session, principal, space_id)).space
+            version = await assets.resolve(session, space, payload.asset_version, "AGENT")
+            await assets.validate(session, space, principal, version, self, self.workspace_mcp)
+            data = version.snapshot
+            agent = self.application.workspace_text_agent(data["base_agent_id"], data["base_agent_version"])
+            text = f"配置任务指令\n{data['instructions']}\n\n本次任务说明\n{payload.input}"
+            snapshot["asset"] = dict(id=str(version.id), number=version.number, digest=version.digest,
+                                     skills=data["skills"], tools=data["tools"])
+        elif config is not None:
             agent = self.application.workspace_text_agent(config.base_agent_id, config.base_agent_version)
             text = f"配置任务指令\n{config.instructions}\n\n本次任务说明\n{payload.input}"
             snapshot["agent_config"] = {

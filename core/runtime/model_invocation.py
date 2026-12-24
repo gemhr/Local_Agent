@@ -1232,6 +1232,10 @@ class ModelInvocationRouter:
 
                 if guard is not None:
                     guard.check(async_submit)
+                if asset_guard := getattr(run_context, "asset_guard", None):
+                    if not async_submit:
+                        raise ValueError("ASSET_AUTHORITY_REQUIRED")
+                    async_submit(asset_guard())
                 if mission_guard := getattr(run_context, "mission_guard", None):
                     if not async_submit:
                         raise ValueError("MISSION_AUTHORITY_REQUIRED")

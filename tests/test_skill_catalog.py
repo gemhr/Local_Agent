@@ -54,7 +54,8 @@ def test_discovery_duplicates_and_incomplete_directory(tmp_path):
 
 def test_business_packages_and_agent_visibility():
     catalog = SkillCatalog.discover([ROOT / "skills"])
-    assert len(catalog.list()) == 3
+    assert {s.name for s in catalog.list()} == {"ci-failure-investigation", "ci-environment-check",
+                                               "feature-impact-analysis", "taskmesh"}
     for skill in catalog.list():
         assert skill.package_path == ROOT / "skills" / skill.name
         assert skill.description and skill.body

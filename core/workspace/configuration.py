@@ -284,15 +284,35 @@ class WorkspaceConfiguration:
         async with self.database.transaction() as session:
             await WorkspaceService.require_write_access_in_session(session, principal, space_id, manage=True)
             definition = self.application.workspace_text_agent()
-            for target in payload.targets:
+            from core.workspace.assets import step_pin, validate
+            pins = {}
+            for index, target in enumerate(payload.targets, 1):
+                nodes = [n for n in payload.graph.nodes if n.agent == f"a{index}"]
+                if target.version_id:
+                    from core.workspace.assets import resolve, require
+                    version = await resolve(session, await session.get(SpaceRow, space_id), target.version_id, "AGENT")
+                    require(version.asset_id == target.config_id and version.number == target.revision
+                            and version.snapshot["base_agent_version"] == definition.agent_version
+                            and version.snapshot["target"] == str(space_id)
+                            and version.snapshot["runtime"] == "NATIVE")
+                    space = await session.get(SpaceRow, space_id)
+                    await validate(session, space, principal, version, self, getattr(self.workflow, "workspace_mcp", None))
+                    for node in nodes:
+                        pins[node.key] = step_pin(version, node.tools)
+                    continue
+                if any(n.tools is not None for n in nodes):
+                    raise WorkspaceError("TASK_TARGET_DENIED", 409, "旧配置使用原取证合同")
                 agent = await self.agent_in_space(session, principal, space_id, target.config_id)
                 _check_revision(agent.revision, target.revision)
                 if (agent.personal_runtime is not None or agent.base_agent_id != definition.agent_id
                         or agent.base_agent_version != definition.agent_version):
                     raise WorkspaceError("TASK_TARGET_DENIED", 409, "图仅允许已授权 Native 文本配置")
             snapshot = dict(mode="graph", space_id=str(space_id), tenant_id=principal.tenant_id,
-                            agent_version=definition.agent_version, lookup="task_evidence_line" in definition.allowed_tools,
+                            agent_version=definition.agent_version, lookup=("task_evidence_line" in definition.allowed_tools
+                                and any(not t.version_id for t in payload.targets)),
                             graph_release=payload.model_dump(mode="json"))
+            if pins:
+                snapshot["step_assets"] = pins
             version = canonical_payload_digest(snapshot)
             key = "graph:"+str(payload.workflow_id)
             if not await session.get(WorkflowVersionRow, (key, version)):

@@ -68,6 +68,7 @@ class RuntimeEdit(WorkspaceInput):
 class AgentTask(WorkspaceInput):
     kind: Literal["AGENT"]
     request_id: UUID
+    asset_version: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     config_id: UUID | None = None
     expected_revision: Revision | None = None
     agent_id: Identifier | None = None
@@ -85,6 +86,11 @@ class AgentTask(WorkspaceInput):
     def validate_target(self):
         if (self.sandbox and self.runtime_kind != "NATIVE") or (self.sandbox_files and not self.sandbox):
             raise ValueError("Sandbox 文件仅支持启用 Sandbox 的 Native 任务")
+        if self.asset_version:
+            if (self.runtime_kind != "NATIVE" or self.sandbox or self.runtime_instance_id or self.config_id
+                    or self.agent_id or self.agent_version or self.expected_revision):
+                raise ValueError("正式资产仅可使用固定 Native 版本")
+            return self
         if self.config_id is not None:
             if self.agent_id is not None or self.agent_version is not None or self.expected_revision is None:
                 raise ValueError("保存的 Agent 要求精确修订号，不能同时选择注册 Agent")
@@ -113,6 +119,7 @@ class WorkflowTaskLaunch(WorkspaceInput):
 
 
 class EvidenceTarget(WorkspaceInput):
+    version_id: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     config_id: UUID
     revision: Revision
     contains: Annotated[str, Field(min_length=1, max_length=120)]
@@ -130,11 +137,15 @@ class EvidenceDefinition(WorkspaceInput):
     limits: TaskLimits = Field(default_factory=TaskLimits)
     kind: Literal["DYNAMIC", "GRAPH"]
     goal: Instruction
-    targets: list[EvidenceTarget] = Field(min_length=2, max_length=6)
+    targets: list[EvidenceTarget] = Field(min_length=1, max_length=6)
     graph: FixedGraph | None = None
 
     @model_validator(mode="after")
     def distinct_targets(self):
+        if len(self.targets) == 1 and not self.targets[0].version_id:
+            raise ValueError("单一目标仅支持固定版本")
+        if self.kind != "GRAPH" and any(t.version_id for t in self.targets):
+            raise ValueError("固定版本只允许在确定性图中使用")
         for i, target in enumerate(self.targets):
             if target.after and (self.kind != "DYNAMIC" or target.after not in {f"a{j+1}" for j in range(i)}):
                 raise ValueError("顺序验收只能引用前序目标")

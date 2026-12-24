@@ -191,6 +191,8 @@ def pinned_loop_config(router, agent_id, run_context, *, request_counting_policy
     skills = (deepcopy(frozen_config.get("skills", {})) if frozen_config is not None else
         freeze_skills(getattr(router, "skill_catalog", None), definition,
             (item.descriptor.name for item in registrations)))
+    if hasattr(run_context, "asset_skills"):
+        skills = run_context.asset_skills
     if skills:
         config["skills"] = skills
     # 旧 Run 的 profile 序列化不能因新增默认字段而改变冻结身份。
@@ -325,20 +327,27 @@ def context_sources_v2(frame, iterations):
             messages = [{"role": "assistant", "content": json.dumps({"kind": item.decision_kind, "calls": calls}, ensure_ascii=False)},
                 {"role": "user", "content": json.dumps(item.observation, ensure_ascii=False, sort_keys=True)}]
         skill_loads = []
-        for call, result in zip(calls, results):
-            if call["function"]["name"] != "load_skill" or result["result"].get("outcome") != "SUCCEEDED":
+        for pos, (call, result) in enumerate(zip(calls, results)):
+            if call["function"]["name"] not in ("load_skill", "read_skill_resource") or result["result"].get("outcome") != "SUCCEEDED":
                 continue
             try:
                 name = json.loads(call["function"]["arguments"])["name"]
                 content = json.loads(result["result"]["content"])
-                expected = frame.pinned_config["skills"][name]["files"]["SKILL.md"]
+                identity = frame.pinned_config["skills"][name]
+                if call["function"]["name"] == "read_skill_resource" and "id" not in identity:
+                    continue
+                relative = json.loads(call["function"]["arguments"]).get("relative_path", "SKILL.md")
+                expected = identity["files"][relative]
                 from hashlib import sha256
                 if (content["name"] != name or content["sha256"] != expected
                         or sha256(content["content"].encode("utf-8")).hexdigest() != expected):
                     raise ValueError("Skill 正文身份不符")
             except (KeyError, TypeError, ValueError):
                 raise LoopStopped("CONTEXT_VALIDATION_FAILED") from None
-            key = (name, expected)
+            key = (name, identity.get("id"), relative, expected)
+            if "id" in identity and key in loaded_skills and frame.context_seed["protocol_mode"] == "native":
+                messages[pos+1]["content"] = json.dumps(dict(name=name, relative_path=relative,
+                    sha256=expected, already_loaded=True))
             skill_loads.append({"name": name, "sha256": expected, "first": key not in loaded_skills})
             loaded_skills.add(key)
         read_only = item.observation.get("all_read_only") is True

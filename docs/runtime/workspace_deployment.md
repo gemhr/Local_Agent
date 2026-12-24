@@ -51,7 +51,7 @@ uv run python server.py
 - `POST /api/v1/spaces/{space_id}/tasks` 接受 `DYNAMIC`、`GRAPH` 和 `PUBLISHED_GRAPH`。前两者包含 request_id、goal、source、targets。2 至 6 个 target 分别给出 Native 配置的 config_id、revision 和完整单行中必须包含的 contains。服务端为其分配 a1、a2 等别名。同一配置可绑定不同关键词。动态目标可用 after 指定必须在前序目标之后出现。控制器传递已验证行号、摘要和依赖引用，复核来源与顺序，不能据此证明材料本身真实。动态计划拒绝额外字段及越权目标。
 - 管理员可用 `POST /api/v1/spaces/{space_id}/workflow-graphs/publish` 发布 GRAPH，包含 workflow_id、name、goal、targets、graph，不含 source。版本为冻结快照摘要。GET 同级 workflow-graphs 列举版本。PUBLISHED_GRAPH 需要 workflow_id、version、request_id、source。审批图限具备管理权限的发起人。动态私有定义不进入发布目录。
 - 图首节点为入口，按正向拓扑顺序声明 nodes。每个节点含 key、kind、default。agent 节点指定 agent 别名，可设 approval。verify 节点不调用模型。fact 为目标别名，值为原文匹配行数。cases 按 value 严格类型相等匹配，未匹配走 default。边含 target，返回自身或前序必须声明正 back_limit。出口为 SUCCESS、WAIT_USER 或 INCOMPLETE，成功仍须满足所有冻结目标。visits 最大 12。
-- workflow_runs 拥有业务状态、checkpoint、deadline、lease、fence 和 revision，workflow_task_events 记录有序转移与原 Run 引用。子 Run 由 RunControl 接纳。只允许 core_router Native 配置，每次最多 1 模型请求，规划零工具，核验最多 1 次绑定原文的 task_evidence_line。无外部 Runtime、个人设备、Sandbox 或 MCP 派发。总期限 10 分钟，最多 12 次访问和 Run、1 次重规划、1 次非法计划纠正。可通过 limits 配置冻结 input_tokens、output_tokens、total_tokens 和 no_progress，默认 131072、24576、155648、3。每次预扣输入序列化字节数加 2048 及输出上限 2048，最终请求仍须符合可靠计数或绑定的字节上界。供应商完整报告按实际 Token 结算，否则保守占用，不推算费用。未接纳且封锁派发后才退还运行额度。等待不消耗无进展次数，版本更新不清零。
+- workflow_runs 拥有业务状态、checkpoint、deadline、lease、fence 和 revision，workflow_task_events 记录有序转移与原 Run 引用。子 Run 由 RunControl 接纳。常规步骤只允许 core_router Native 配置，每次最多 1 模型请求，规划零工具，核验最多 1 次绑定原文的 task_evidence_line。常规步骤无外部 Runtime、个人设备、Sandbox 或 MCP 派发。专业固定版本步骤见下文。总期限 10 分钟，最多 12 次访问和 Run、1 次重规划、1 次非法计划纠正。可通过 limits 配置冻结 input_tokens、output_tokens、total_tokens 和 no_progress，默认 131072、24576、155648、3。每次预扣输入序列化字节数加 2048 及输出上限 2048，最终请求仍须符合可靠计数或绑定的字节上界。供应商完整报告按实际 Token 结算，否则保守占用，不推算费用。未接纳且封锁派发后才退还运行额度。等待不消耗无进展次数，版本更新不清零。
 
 动态任务按材料顺序采集首条匹配。多个独立候选会增加首条来源复核，后续证据同时匹配并更新既有目标时使旧引用与依赖闭包失效。顺序不符可改取符合顺序的行，引用错误可收窄到指定源行。重规划沿用原额度并保留历史计划、失效引用和独立成果。无可行路径、无进展或额度不足时停止。
 - 详情 `GET /api/v1/workspace/tasks/WORKFLOW/{task_id}` 的 loop 返回版本、证据引用和余额。追加 `/events?after_cursor=N` 按任务序号短连接补流，409 时刷新快照。产物为依托原 Run 已确认输出的文本摘要引用。任务操作 `POST /api/v1/spaces/{space_id}/task-loops/{task_id}/{action}` 需 request_id、revision、visit、digest。approve 和 reject 还需 binding，WAIT_USER 的 resume 需 supplement。cancel 先封锁新派发，未证实终止的 Run 继续对账。截止也向原 Run 请求取消，UNKNOWN 或 DEADLINE_UNKNOWN 保留预约，约每 30 秒按原 ID 重查。只有可信终态才结算，迟到产物仅记录在历史访问中，不恢复推进。
@@ -67,3 +67,13 @@ uv run python server.py
 4. 详情 last_sequence 用于 `/{id}/stream?after=N` 短连接补流，游标越界 409 后重新读取详情。历史可用 events 和 cycles 读取。pause、resume、cancel、revoke 需 expected_revision。撤销不支持恢复授权，需要新建。暂停使旧执行意图失效，继续仅重新检查可信事实，不重放已登记动作。取消或过期不证明外部执行已终止，结算未完成时按原 ID 对账，不强制释放 UNKNOWN。
 
 子任务通过原 Task 创建事务和 Supervisor 入场。父级按单轮最多 180 秒预约并限制子任务绝对期限，按预约到结算的访问时间向上取整保守扣账，最多扣除本轮预约。此数可能包含恢复等待，非供应商计费时间。不可用的 Token 用量按预约上界计。只允许个人空间当前 USER 主体，禁止自动修复、个人设备、动态代码和外部 Runtime。原 Stage8 Mission 路由保持独立。
+
+## 工作台资产版本与发布
+
+升级至 `0065_workspace_asset_versions` 后，在工作台资产页保存个人 Skill 或冻结已有 Agent。API 使用 `/api/v1/spaces/{space_id}/assets` 和 `/publications`。个人 Agent 使用固定的 Native core_router。启用 `LOCAL_AGENT_WORKSPACE_CHAT_DURABLE_LOOP=1`，远程模型需具备可用的请求计数策略。仅在部署方接受估算准入时启用 `LOCAL_AGENT_ORDINARY_ESTIMATED_REQUEST_ADMISSION=1`。无法建立持久循环时资产执行失败关闭。
+
+Skill 保存为 UTF-8 文本与最多 31 个 `references/**/*.md` 虚拟资源，包含正文的每个文件按 JSON 转义后最多 60000 字节，原文合计最多 1 MiB。资源不访问宿主文件系统，脚本和权限声明不受支持。先发布团队 Skill，再按目标团队的 Skill 版本与只读 MCP 绑定冻结 Agent。申请人与批准人必须不同。仅使用运维已配置的受信服务与执行主体授权。绑定变化后需重新冻结和审核。撤销阻止后续执行，历史记录继续按当前空间和对象权限读取。
+
+提交任务使用 `asset_version`，不同时指定个人设备、Sandbox 或其他配置。图目标使用 `config_id`、`revision` 和 `version_id` 固定正式版本。允许单一正式目标或混合图。动态任务和 Mission 不接纳正式版本。图节点 `tools` 省略时采用版本授权上界，指定时只允许子集，空数组强制纯文本，读取引用须同时允许加载正文。旧配置保留原取证授权。含依赖且启用工具的步骤复用持久循环，每次最多 5 次模型及 5 次工具调用，预约输入 49152、输出 8192、合计 57344 Token，受整图 12 次模型、12 次工具和共享 Token 总量限制。审批等待只恢复原预留 Run。调查结果投影 `asset.investigation` 只接受同一 Run 的完整成功回执与输出中一致的 job_id、case_id、failure 和 evidence_id，附操作 ID 和回执摘要。其他文本不声明核实。存在已保存版本时禁止降级删除资产表。
+
+正式 MCP 资产要求运维在受信 HTTP 服务配置中指定稳定的 `deployment_id`（1 至 128 位字母、数字、点、下划线、加减号），重启后由管理员重新保存空间绑定。与端点摘要、server_id、初始化 name/version、TaskMesh 专属版本共同冻结。协议自报仅用于识别漂移，服务认证仍依赖受信配置和传输授权。身份变化或旧版本缺少身份时必须重新绑定、冻结和审核，不回填旧版本。普通未版本化连接沿用原合同。审批后启动前确定性拒绝保留原审批和领取，记录 NOT_COMMITTED、空 started_at 和安全错误码，不重试。已启动且结果不确定时沿用 UNKNOWN 对账。

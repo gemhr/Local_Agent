@@ -1534,6 +1534,13 @@ class ToolExecutionService:
             durable_service is not None
             and (side_effecting or loop_enabled or query_enabled)
         )
+        def denied(code):
+            return ToolExecutionError(invocation_id=invocation.invocation_id, attempt_id=None,
+                tool_name=spec.tool_name, category=ToolErrorCategory.PERMISSION_DENIED,
+                safe_error_code=code, safe_message="派发前授权失效，工具未启动",
+                phase=ToolExecutionPhase.VALIDATION, provider_started=False,
+                side_effect_state=ToolSideEffectState.NOT_STARTED, retry_disposition=RetryDisposition.UNSAFE)
+
         if durable_enabled:
             if durable_lease is None:
                 raise RuntimeError("side-effect Tool 缺少 current durable Run lease")
@@ -1551,6 +1558,9 @@ class ToolExecutionService:
                 )) if loop_enabled else {}),
             )
             if durable_record.state.value != "PREPARED":
+                if (durable_record.state.value == "NOT_COMMITTED" and durable_record.started_at is None
+                        and durable_record.last_safe_error_code):
+                    return denied(durable_record.last_safe_error_code)
                 if durable_record.state.value == "COMMITTED":
                     try:
                         return durable_service.restore_committed_result(durable_record)
@@ -1623,6 +1633,16 @@ class ToolExecutionService:
             nonlocal last_error
             try:
                 await run_context.validate_execution_ownership()
+                if asset_guard := getattr(run_context, "asset_guard", None):
+                    from core.workspace.service import WorkspaceError
+                    from core.auth import AuthError
+                    try:
+                        await asset_guard(invocation.tool_name)
+                    except (WorkspaceError, AuthError) as exc:
+                        if durable_enabled:
+                            await durable_service.deny_before_start(durable_lease, invocation.invocation_id, exc.code)
+                        last_error = denied(exc.code)
+                        raise ToolAttemptFailed(last_error) from None
                 await _execute_tool_fault_point(
                     fault_controller,
                     FaultPoint.TOOL_BEFORE_ATTEMPT,
@@ -1660,11 +1680,9 @@ class ToolExecutionService:
                 raise
 
         def category_of(exc: BaseException) -> ModelFailureCategory:
-            if isinstance(exc, (MemoryContextError, LoopSuspended)):
-                raise exc  # 使用资格拒绝不进入 Tool retry 分类，也不丢失 UNKNOWN 原事实。
-            if isinstance(exc, ToolAttemptFailed):
-                return _model_category(exc.error.category)
-            return ModelFailureCategory.UNKNOWN_FAILURE
+            if not isinstance(exc, ToolAttemptFailed):
+                raise exc
+            return _model_category(exc.error.category)
 
         def should_retry(
             category: ModelFailureCategory, retry_index: int

@@ -71,13 +71,15 @@ async def assets(s, principal, space, instance_id, workflow_id, version):
         deny("MISSION_ASSET_DENIED")
     graph = GraphPublication.model_validate(snap["graph_release"])
     nodes = graph.graph.nodes
-    if (str(graph.workflow_id) != workflow_id or [t.contains for t in graph.targets] != ["FAIL", "CASE"]
+    if (any(n.tools is not None for n in nodes) or str(graph.workflow_id) != workflow_id or [t.contains for t in graph.targets] != ["FAIL", "CASE"]
             or [n.agent for n in nodes] != ["a1", "a2"] or graph.graph.visits != 2
             or any(n.approval or n.cases for n in nodes)
             or [n.default.target for n in nodes] != [nodes[1].key, "SUCCESS"]):
         deny("MISSION_GRAPH_DENIED")
     configs = []
     for target in graph.targets:
+        if target.version_id:
+            raise WorkspaceError("MISSION_AGENT_DENIED", 409, "长期任务不接纳资产版本")
         agent = await s.get(WorkspaceAgentRow, target.config_id)
         if (not agent or agent.personal_runtime is not None or agent.space_id != space
                 or agent.tenant_id != principal.tenant_id or agent.revision != target.revision

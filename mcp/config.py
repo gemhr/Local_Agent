@@ -63,7 +63,7 @@ _ALLOWED_RISK_FACTS = frozenset(
 _ALLOWED_RISK_LEVELS = frozenset({"LOW", "MEDIUM", "HIGH"})
 
 _ALLOWED_SERVER_FIELDS = frozenset(
-    {"server_id", "command", "arguments", "environment", "enabled", "tools", "endpoint", "discovery_credential_env", "taskmesh_version", "workspace_managed", "max_in_flight"}
+    {"server_id", "command", "arguments", "environment", "enabled", "tools", "endpoint", "discovery_credential_env", "taskmesh_version", "deployment_id", "workspace_managed", "max_in_flight"}
 )
 TASKMESH_WRITE_TOOLS = frozenset({"submit_job", "stop_job"})
 TASKMESH_JOB_TOOLS = frozenset({"stop_job", "get_job_status", "get_case_results"})
@@ -117,6 +117,17 @@ class McpServerConfig:
     taskmesh_version: str | None = None
     workspace_managed: bool = False
     max_in_flight: int = 4
+    deployment_id: str | None = None
+
+    def asset_deployment(self, name, version):
+        # 身份来自运维配置，协议自报字段只用于漂移检测。
+        values = (self.deployment_id, name, version)
+        if any(not isinstance(v, str) or v.strip().lower() in {"", "unknown", "none", "null"}
+               or len(v) >= 256 for v in values):
+            return None
+        if self.taskmesh_version and (name, version) != ("taskmesh", self.taskmesh_version):
+            return None
+        return dict(id=self.deployment_id, name=name, version=version, taskmesh=self.taskmesh_version)
 
     def environment_dict(self) -> dict[str, str]:
         return dict(self.environment)
@@ -245,6 +256,11 @@ def _parse_server(server_id: object) -> McpServerConfig:
         ):
             raise McpConfigError("remote_discovery_credentials_invalid")
         tools = _parse_tool_mappings(server_id.get("tools", {}))
+        deployment = server_id.get("deployment_id")
+        if "deployment_id" in server_id and (not isinstance(deployment, str)
+                or not re.fullmatch(r"[0-9A-Za-z_.+-]{1,128}", deployment)
+                or deployment.lower() in {"unknown", "null", "none"}):
+            raise McpConfigError("deployment_id_invalid")
         taskmesh_version = server_id.get("taskmesh_version")
         workspace_managed = server_id.get("workspace_managed", False)
         max_in_flight = server_id.get("max_in_flight", 4)
@@ -271,9 +287,9 @@ def _parse_server(server_id: object) -> McpServerConfig:
             raise McpConfigError("remote_tool_risk_facts_required")
         return McpServerConfig(server_id=server_id_value, command="", enabled=enabled, tools=tools,
                                endpoint=endpoint, discovery_credential_env=tuple(refs) if refs else None,
-                               taskmesh_version=taskmesh_version, workspace_managed=workspace_managed,
+                               taskmesh_version=taskmesh_version, deployment_id=deployment, workspace_managed=workspace_managed,
                                max_in_flight=max_in_flight)
-    if {"discovery_credential_env", "taskmesh_version", "workspace_managed", "max_in_flight"} & server_id.keys():
+    if {"discovery_credential_env", "taskmesh_version", "deployment_id", "workspace_managed", "max_in_flight"} & server_id.keys():
         raise McpConfigError("remote_discovery_config_invalid")
     command = server_id.get("command")
     if (

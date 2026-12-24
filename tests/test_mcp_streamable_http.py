@@ -14,6 +14,7 @@ from mcp.registration import build_mcp_registrations
 @pytest.mark.asyncio
 async def test_remote_stateless_discovery(monkeypatch):
     calls = []
+    info = {"name": "fixture", "version": "1"}
 
     class Endpoint(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -33,7 +34,7 @@ async def test_remote_stateless_discovery(monkeypatch):
                 result = {
                     "protocolVersion": "2025-06-18",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "fixture", "version": "1"},
+                    "serverInfo": info,
                 }
             elif req["method"] == "tools/call":
                 result = {"content": [{"type": "text", "text": "test result"}]}
@@ -71,7 +72,7 @@ async def test_remote_stateless_discovery(monkeypatch):
                 McpServerConfig(
                     "fixture",
                     "",
-                    endpoint=url,
+                    endpoint=url, deployment_id="trusted",
                     discovery_credential_env=(
                         "LOCAL_AGENT_MCP_SECRET_CLIENT",
                         "LOCAL_AGENT_MCP_SECRET_SUBJECT",
@@ -140,6 +141,53 @@ async def test_remote_stateless_discovery(monkeypatch):
                     timeout=2,
                 )
                 assert calls[-1] == "tools/call"
+                from types import SimpleNamespace
+                from core.runtime.execution_aggregate import canonical_payload_digest
+
+                async def revoked(name):
+                    assert name == "local"
+                    raise McpProtocolError("revoked")
+
+                ref = dict(server="fixture", name="read_example", local="local",
+                           schema=descriptor.input_schema_digest, description=canonical_payload_digest("example"))
+                cfg = result.client.server_config
+                ref.update(endpoint=canonical_payload_digest(url), deployment=cfg.asset_deployment("fixture", "1"))
+
+                async def allow(name):
+                    assert name == "local"
+
+                run = SimpleNamespace(asset_guard=allow, asset_mcp={"local": ref})
+                async def invoke():
+                    await result.client.execute_read(run_context=run, remote_name="read_example",
+                        schema_digest=descriptor.input_schema_digest, arguments={}, timeout=2)
+
+                await invoke()
+                assert calls.count("tools/call") == 2
+                for name, version, deployment in (("replacement","1","trusted"), ("fixture","2","trusted"),
+                                                   ("fixture","1","old"), ("fixture","1",None)):
+                    info.update(name=name, version=version)
+                    ref["deployment"] = cfg.asset_deployment("fixture", "1") if deployment else None
+                    if deployment:
+                        ref["deployment"]["id"] = deployment
+                    with pytest.raises(McpProtocolError, match="remote_deployment_changed"):
+                        await invoke()
+                    assert calls.count("tools/call") == 2
+                    print(name, version, deployment, "remote_deployment_changed additional calls=0")
+                from dataclasses import replace
+                taskmesh = replace(cfg, taskmesh_version="1")
+                assert taskmesh.asset_deployment("taskmesh", "1")
+                assert not taskmesh.asset_deployment("taskmesh", "2")
+                assert not taskmesh.asset_deployment("replacement", "1")
+                assert not cfg.asset_deployment("", "1")
+                assert not cfg.asset_deployment("fixture", "unknown")
+                ref["deployment"] = cfg.asset_deployment("fixture", "1")
+                run.asset_guard = revoked
+                for message in ("revoked", "remote_tool_schema_changed"):
+                    with pytest.raises(McpProtocolError, match=message):
+                        await result.client.execute_read(run_context=run, remote_name="read_example",
+                            schema_digest=descriptor.input_schema_digest, arguments={}, timeout=2)
+                    ref["description"] = canonical_payload_digest("changed")
+                assert calls.count("tools/call") == 2
             finally:
                 await result.client.close()
         finally:

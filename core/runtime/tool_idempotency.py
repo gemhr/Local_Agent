@@ -243,6 +243,17 @@ class DurableToolInvocationService:
                 )
             return self._record(row)
 
+    async def deny_before_start(self, lease, invocation_id, code):
+        async with self.database.transaction() as session:
+            await self._lock_current_lease(session, lease)
+            row = await self._locked_row(session, invocation_id)
+            self._assert_owner(row, lease)
+            if row.state != ToolInvocationState.PREPARED.value or row.started_at is not None:
+                raise ValueError("TOOL_ALREADY_DISPATCHED")
+            row.state = ToolInvocationState.NOT_COMMITTED.value
+            row.last_safe_error_code = code
+            row.version += 1
+
     async def start(
         self, *, lease: RunLease, invocation_id: str,
         budget_repository: object | None = None, budget_operation: dict | None = None,

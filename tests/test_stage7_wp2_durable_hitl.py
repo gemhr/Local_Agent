@@ -463,7 +463,7 @@ async def test_controller_reentry_uses_canonical_durable_approval(clean_database
 
 @pytest.mark.parametrize(
     ("decision_path", "expected_status", "expected_execution"),
-    (("approve", "APPROVED", 1), ("reject", "REJECTED", 0)),
+    (("approve", "APPROVED", 1), ("reject", "REJECTED", 0), ("approve", "APPROVED", 0)),
 )
 @pytest.mark.asyncio
 async def test_cross_instance_authenticated_http_continues_production_tool_chain(
@@ -503,6 +503,26 @@ async def test_cross_instance_authenticated_http_continues_production_tool_chain
     )
     worker_errors = []
     worker_results = []
+    revoked = decision_path == "approve" and not expected_execution
+    if revoked:
+        from core.runtime.tool_idempotency import DurableToolInvocationService
+        from core.persistence.repositories.memory_lifecycle import MemoryLifecycleRepository
+        from core.workspace.service import WorkspaceError
+        from core.runtime.tool_execution import ToolExecutionFailed
+        from core.persistence.models import DurableToolInvocationRow
+        await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
+        harness.context.attach_durable_lease(lease)
+        durable = DurableToolInvocationService(clean_database)
+        router.tool_execution_service.durable_invocation_service = durable
+
+        async def deny(name):
+            assert (await harness.service.status(approval_id)).value == "APPROVED"
+            raise WorkspaceError("ASSET_DENIED", 403, "revoked")
+
+        harness.context.asset_guard = deny
+        from unittest.mock import Mock
+        spy = Mock(wraps=adapter.invoke_once)
+        monkeypatch.setattr(type(adapter), "invoke_once", spy)
 
     def worker():
         try:
@@ -557,6 +577,28 @@ async def test_cross_instance_authenticated_http_continues_production_tool_chain
                     .where(DurableToolExecutionClaimRow.approval_id == approval_id)
                 )
             ).scalar_one()
+        if revoked:
+            assert claim_count == 1
+            spy.assert_not_called()
+            assert len(worker_errors) == 1 and isinstance(worker_errors[0], ToolExecutionFailed), worker_errors
+            assert worker_errors[0].error_code == "ASSET_DENIED"
+            async with clean_database.session() as session:
+                row = await session.scalar(select(DurableToolInvocationRow).filter_by(run_id=lease.run_id))
+                assert row.approval_id == approval_id and row.execution_claim_id
+                assert row.state == "NOT_COMMITTED" and row.last_safe_error_code == "ASSET_DENIED"
+                assert row.started_at is row.committed_at is row.committed_result is None
+            restored = DurableToolInvocationService(clean_database)
+            with pytest.raises(ValueError, match="PREPARED"):
+                await restored.start(lease=lease, invocation_id=row.invocation_id)
+            assert (await restored.get(row.invocation_id)).state.value == "NOT_COMMITTED"
+            harness.context.attach_durable_tool_invocation(await restored.get(row.invocation_id))
+            del harness.context.asset_guard
+            outcome = await router.tool_execution_service.execute(
+                invocation=adapter.build_invocation(tool_args), adapter=adapter, run_context=harness.context, step_id="step")
+            assert outcome.safe_error_code == "ASSET_DENIED" and not outcome.provider_started
+            spy.assert_not_called()
+            print("APPROVED claim=1 ASSET_DENIED NOT_COMMITTED started=0 committed=0 recovery denied")
+            return
         assert claim_count == expected_execution
         if decision_path == "approve":
             assert worker_errors == []

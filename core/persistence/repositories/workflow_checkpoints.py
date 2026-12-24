@@ -10,7 +10,9 @@ from core.persistence.models import WorkflowRunRow, WorkflowTaskEventRow
 TOKEN_KEYS = ("input_tokens", "output_tokens", "total_tokens")
 
 
-def token_envelope(text):
+def token_envelope(text, asset=False):
+    if asset:
+        return dict(input_tokens=49152, output_tokens=8192, total_tokens=57344)
     # 包含工具结果的完整源文已在派发输入内，另留消息模板和协议空间。最终请求仍须再次核对。
     import json
     bound = len(json.dumps(text, ensure_ascii=False).encode("utf-8")) + 2048
@@ -51,7 +53,7 @@ def append_event(session, row, kind, transition, facts, run_id=None):
         transition=transition, kind=kind, facts=facts, platform_run_id=run_id))
 
 
-def reserve_visit(session, row, step, inputs_digest, envelope):
+def reserve_visit(session, row, step, inputs_digest, envelope, *, asset=None):
     state = row.checkpoint
     if state.get("pending"):
         raise ValueError("TASK_RECONCILIATION_REQUIRED")
@@ -68,6 +70,8 @@ def reserve_visit(session, row, step, inputs_digest, envelope):
     visit = state["visit"] + 1
     pending = dict(intent=intent, run_id=run_id, version=state["version"], visit=visit,
                    step=step, inputs_digest=inputs_digest, attempt=1, reserved=envelope)
+    if asset:
+        pending["asset"] = asset
     row.checkpoint = dict(state, visit=visit, remaining=remaining, pending=pending)
     row.status = "RUNNING"
     append_event(session, row, "RESERVED", intent, pending, run_id)
@@ -95,7 +99,7 @@ def settle_visit(session, row, intent, usage, evidence_refs, *, source="CONSERVA
                  dict(intent=intent, visit=pending["visit"], usage=usage, token_source=source, outcome=outcome, evidence_refs=evidence_refs))
 
 
-async def current_catalog(session, row):
+async def current_catalog(session, row, mcp=None):
     from uuid import UUID
     from core.persistence.models import WorkspaceAgentRow, UserRow, SpaceRow
     from core.persistence.repositories.spaces import SpaceRepository
@@ -106,7 +110,44 @@ async def current_catalog(session, row):
     if (not user or user.disabled_at or user.principal_kind != "HUMAN" or user.tenant_id != row.tenant_id
             or visible is None or (row.checkpoint.get("requires_manager") and visible.space_role not in {"OWNER", "ADMIN"})):
         return False
-    for target in row.checkpoint["catalog"].values():
+    for alias, target in row.checkpoint["catalog"].items():
+        if target.get("version_id"):
+            from core.workspace.assets import resolve, WorkspaceError, step_pin
+            from core.auth import AuthError
+            from types import SimpleNamespace
+            try:
+                version = await resolve(session, await session.get(SpaceRow, row.space_id),
+                                        UUID(target["version_id"]), "AGENT")
+                space = await session.get(SpaceRow, row.space_id)
+                actor = SimpleNamespace(tenant_id=user.tenant_id, user_id=user.id)
+                for ref in version.snapshot["skills"].values():
+                    skill = await resolve(session, space, UUID(ref["id"]), "SKILL")
+                    if skill.digest != ref["digest"]:
+                        return False
+                for ref in version.snapshot["tools"].values():
+                    binding = (space.mcp_bindings or {}).get(ref["server"], {})
+                    if (not binding.get("enabled") or binding.get("revision") != ref["binding"]
+                            or binding.get("deployment") != ref["deployment"] or not ref["deployment"]
+                            or ref["name"] not in binding.get("tools", [])
+                            or mcp and mcp.asset_tool(actor, space, ref["server"], ref["name"]) != ref):
+                        return False
+                for node in (row.checkpoint.get("graph") or {}).get("nodes", []) if row.checkpoint["version"] else ():
+                    if node.get("agent") == alias:
+                        pin = row.checkpoint.get("step_assets", {}).get(node["key"])
+                        if pin and pin != step_pin(version, node.get("tools")):
+                            return False
+                        if not pin and (version.snapshot["skills"] or version.snapshot["tools"]):
+                            return False
+            except (WorkspaceError, AuthError):
+                return False
+            data = version.snapshot
+            if (str(version.asset_id) != target["config_id"] or version.number != target["revision"]
+                    or data["target"] != str(row.space_id) or data["runtime"] != "NATIVE"
+                    or row.mode != "graph" or data["base_agent_id"] != "core_router"
+                    or target.get("instructions", data["instructions"]) != data["instructions"]
+                    or data["base_agent_version"] != row.checkpoint["agent_version"]):
+                return False
+            continue
         agent = await session.get(WorkspaceAgentRow, UUID(target["config_id"]), with_for_update=True)
         if (not agent or agent.personal_runtime is not None or agent.space_id != row.space_id
                 or agent.tenant_id != row.tenant_id or agent.revision != target["revision"]
@@ -130,11 +171,17 @@ async def accept_native(session, task_id, run_id, request):
     row = await session.get(WorkflowRunRow, task_id, with_for_update=True)
     pending = row.checkpoint.get("pending")
     access = request.memory_access_context
-    if not pending or any(pending["reserved"].get(k) != v for k, v in token_envelope(request.input).items()):
+    if not pending or any(pending["reserved"].get(k) != v for k, v in token_envelope(request.input, pending.get("asset")).items()):
         return False
     if bool(row.checkpoint.get("mission_cycle")) != delegated:
         return False
     marker = ""
+    if pending.get("asset"):
+        if (delegated or pending["reserved"]["models"] != 5 or pending["reserved"]["tools"] != 5
+                or row.checkpoint.get("step_assets", {}).get(pending["step"]) != pending["asset"]
+                or pending["step"] != row.checkpoint["cursor"]):
+            return False
+        marker = "asset:"
     if delegated:
         from core.agent_platform.mission_execution import guard_child
         from core.workspace.service import WorkspaceError
