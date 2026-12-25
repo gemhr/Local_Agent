@@ -8,7 +8,7 @@ type Page = {items:Summary[]; more:boolean}
 type Budget = Record<string,number>
 type Detail = Summary & {
   grant:string; grant_until:string; settlement_pending:boolean; last_sequence:number
-  limits:Budget; reserved:Budget; spent:Budget; facts:Record<string,string>; scope:Graph
+  limits:Budget; reserved:Budget; spent:Budget; facts:Record<string,string>; scope:Graph & {team?:string; instance_id?:string; job?:number; cluster?:string; build?:string; resource?:number; case?:string}
   cycles:{cycle_id:string; number:number; task?:string; settlement:string; result?:{artifacts?:{digest:string;kind:string}[]}}[]
   events:{sequence:number; at:string; status:string; kind:string; reason?:string; summary:object}[]
 }
@@ -61,11 +61,14 @@ export function Missions({api,space}:{api:WorkspaceApi;space:Space}) {
 
   async function submit(data:FormData) {
     const graph = graphs.find(g=>g.version===data.get('version'))
-    if (!graph) return
+    const signal=data.has("investigation")
+    if (!signal && !graph) return
     const key = JSON.stringify([...data.entries()])
     if (key!==pending.current?.key) {
       const deadline = new Date(Date.now()+Number(data.get('hours'))*3600000).toISOString()
-      pending.current={key,body:{instance_id:data.get('instance'),workflow_id:graph.workflow_id,version:graph.version,
+      pending.current={key,body:{...(signal ? {
+        investigation:data.get('investigation'),resource:Number(data.get('resource')),case:data.get('case'),build:data.get('build')
+      } : {instance_id:data.get('instance'),workflow_id:graph!.workflow_id,version:graph!.version}),
         deadline_at:deadline,grant_until:deadline,consent:data.has('consent'),request_id:crypto.randomUUID(),
         interval_seconds:Number(data.get('interval')),limits:{total_tokens:Number(data.get('tokens'))}}}
     }
@@ -105,6 +108,18 @@ export function Missions({api,space}:{api:WorkspaceApi;space:Space}) {
         <label><input type="checkbox" required name="consent"/>授权在期限内无人值守读取该合成场景，最多 3 个子任务、6 次模型、6 次只读工具调用，不执行修复。</label>
         <button className="button primary" disabled={busy}>创建长期任务</button>
       </form>
+      <details><summary>等待 TaskMesh 定向修复</summary>
+        <form onSubmit={e=>{e.preventDefault(); void submit(new FormData(e.currentTarget))}}>
+          <label>调查 Workflow ID<input name="investigation" required /></label>
+          <label>原资源编号<input type="number" min="1" name="resource" required /></label>
+          <label>失败用例路径<input name="case" required /></label>
+          <label>目标修复 SHA-256<input name="build" pattern="[0-9a-f]{64}" required /></label>
+          <label>等待小时<input type="number" name="hours" min="1" max="2160" defaultValue="48" required /></label>
+          <input type="hidden" name="interval" value="900"/><input type="hidden" name="tokens" value="77824"/>
+          <label><input type="checkbox" required name="consent"/>授权每 15 分钟只读核查原批次与修复发布。回归需要单独批准。</label>
+          <button disabled={busy}>开始等待</button>
+        </form>
+      </details>
       <h3>我的长期任务</h3>
       {page?.items.map(x=><p key={x.mission_id}><Link to={'/missions/'+x.mission_id+query}>{x.instance_id}</Link> · {x.status} · {x.reason}</p>)}
       <button disabled={!offset} onClick={()=>setOffset(offset-20)}>上一页</button>
@@ -114,6 +129,20 @@ export function Missions({api,space}:{api:WorkspaceApi;space:Space}) {
       {m && <>
         <h3>{m.status} · {m.reason}</h3>
         <p>{m.goal} · {m.instance_id}</p>
+        {m.scope.team && <section>
+          <h3>TaskMesh · Job {m.scope.job}</h3>
+          <Link to={'/tasks/WORKFLOW/'+m.scope.instance_id+'?space='+m.scope.team}>原调查与诊断</Link>
+          <p className="identifier">簇 {m.scope.cluster} · 资源 {m.scope.resource} · {m.scope.case}</p>
+          <p className="identifier">等待修复摘要 {m.scope.build}</p>
+          {m.reason==='PENDING_APPROVAL' && <button disabled={busy} onClick={async()=>{
+            setBusy(true)
+            try {
+              const r=await api.missionPost<{run_id:string}>(root+'/'+id+'/regression',{expected_revision:m.revision})
+              navigate('/tasks/AGENT/'+r.run_id+'?space='+m.scope.team)
+            } catch(e){setError(errorText(e))} finally {setBusy(false)}
+          }}>发起回归审批</button>}
+          <p>{m.status==='COMPLETED'?'目标用例已通过，安全结算已核实。':'尚未确认修复。审批和受理不代表用例通过。'}</p>
+        </section>}
         <p>授权 {m.grant} 至 {date(m.grant_until)} · 截止 {date(m.deadline)}</p>
         {m.status==='WAITING' && <p>下次检查 {date(m.next_check)}</p>}
         {m.settlement_pending && <p role="status">原操作尚未结算，未知状态保留预约。停止追踪不代表外部操作已结束。</p>}

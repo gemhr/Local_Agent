@@ -52,7 +52,8 @@ type Detail = Task & {
       settlement?: {usage:Record<string, number>; token_source:string; outcome:string; evidence_refs:{kind:string;digest:string;run_id:string;operation_id?:string;tool?:string}[]}
       review?: {identity:string; accepted:boolean}}[]
     completed: Record<string, {run_id:string; digest:string; tool?:string; operation_id?:string}> }
-  asset?: object; result?: Result; configuration_revision?: number; runtime_instance_id?: string; input_digest?: string
+  ci?: {job_id:number;cluster:string;revision:string;planned:number;unknown:number;failures:{Version:string;Resource:number;Case:string;Unit:number;Attempt:number;Ordinal:number;Symptom:string}[]}
+  regression?: string; asset?: object; result?: Result; configuration_revision?: number; runtime_instance_id?: string; input_digest?: string
   resource_status?: string; cancel_reason?: string; cancel_state?: string; binding_revision?: number
   sandbox?: SandboxStatus
   workflow?: {
@@ -482,7 +483,7 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
         </li>)}</ol> : !loop && <section className="panel"><ResultPanel result={task.result} /></section>}
         {selectedRun && <button className="button secondary" onClick={() => setSelectedRun(undefined)}>跟踪当前步骤</button>}
         {eventRunId && <RunEvents key={eventRunId} api={api} runId={eventRunId} active={live}
-          approvals={!!task.sandbox || !!task.asset || (!!loop?.pending?.asset && eventRunId===observed)} onRevoked={query.clear} />}
+          approvals={!!task.sandbox || !!task.asset || !!task.regression || (!!loop?.pending?.asset && eventRunId===observed)} onRevoked={query.clear} />}
       </div>
       <aside className="panel task-meta">
         <header className="panel-heading"><Clock3 size={18} /><h2>执行信息</h2></header>
@@ -503,6 +504,14 @@ function TaskDetail({ api, kind, id }: { api: WorkspaceApi; kind: Kind; id: stri
             UNKNOWN: '终止待确认', UNSUPPORTED: '原 Host 已失联，不支持远程终止',
           } as Record<string, string>)[task.cancel_state] ?? task.cancel_state}</dd></div>}
           {task.configuration_revision && <div><dt>配置修订</dt><dd>{task.configuration_revision}</dd></div>}
+          {task.ci && <div><dt>TaskMesh · Job {task.ci.job_id}</dt><dd>
+            <p className="identifier">故障簇 {task.ci.cluster} · 修订 {task.ci.revision}</p>
+            <p>计划 {task.ci.planned} · 未执行或缺证 {task.ci.unknown} · 本簇失败 {task.ci.failures.length}</p>
+            {task.ci.failures.map(x=><p className="identifier" key={x.Unit+'-'+x.Ordinal}>
+              资源 {x.Resource} · {x.Version} · {x.Case} · {x.Symptom} · Unit / Attempt / 序号 {x.Unit}/{x.Attempt}/{x.Ordinal}
+            </p>)}
+            <p>诊断仅供参考。请在个人空间的长期任务中等待受信发布并申请回归。</p>
+          </dd></div>}
           {task.asset && <details><summary>运行资产版本与有效依赖</summary><pre>{JSON.stringify(task.asset,null,2)}</pre></details>}
         {task.input_digest && <div><dt>输入摘要</dt><dd className="identifier">{task.input_digest}</dd></div>}
           <div><dt>创建</dt><dd>{stamp(task.created_at)}</dd></div>

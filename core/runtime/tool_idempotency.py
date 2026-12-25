@@ -310,6 +310,23 @@ class DurableToolInvocationService:
                 or (row.remote_operation is not None and row.remote_operation != operation)
             ):
                 return False
+            if operation.get("mission"):
+                from uuid import UUID
+                from core.agent_platform import missions as ms
+                mission = await session.get(ms.Mission, UUID(operation["mission"]), with_for_update=True)
+                if (not mission or mission.status != "WAITING" or mission.reason_code != "PENDING_APPROVAL"
+                        or mission.facts.get("intent") != operation["intent"]):
+                    return False
+                await ms.authority(session, mission)
+            if intent := operation.get("intent"):
+                # PostgreSQL 事务锁覆盖不同 Run 的并发首次派发，原记录保留对账权。
+                await session.execute(select(func.pg_advisory_xact_lock(int(intent[:15], 16))))
+                existing = await session.scalar(select(DurableToolInvocationRow.invocation_id).where(
+                    DurableToolInvocationRow.remote_operation["intent"].astext == intent,
+                    DurableToolInvocationRow.invocation_id != row.invocation_id,
+                ).limit(1))
+                if existing is not None:
+                    return False
             row.remote_operation = operation
             row.provider_operation_id = operation["operation_id"]
             row.version += 1

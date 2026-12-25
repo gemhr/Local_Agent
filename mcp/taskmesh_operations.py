@@ -13,7 +13,7 @@ from core.persistence.models import (
     DurableApprovalRow,
     DurableToolInvocationRow,
     DurableToolExecutionClaimRow,
-    RuntimeRunExecutionRow,
+    RuntimeRunExecutionRow, WorkspaceAgentSubmissionRow,
 )
 from core.runtime.tool_contract import (
     RetryDisposition,
@@ -36,6 +36,7 @@ from mcp.errors import McpProtocolError
 from mcp.remote_authorization import execution_grant
 
 _ARGUMENTS = {
+    "get_ci_evidence": frozenset({"job_id", "offset"}),
     "submit_job": frozenset(
         {"resource_id", "capability", "version", "cases", "priority"}
     ),
@@ -92,7 +93,7 @@ async def _authorization(database, run_id, config, name):
     return scope, refs, safe_key_digest(credentials[1]), safe_key_digest(credentials[0])
 
 
-async def _submitted_operation(database, config, scope, subject, job_id):
+async def _submitted_operation(database, config, scope, subject, job_id, *, required=True):
     row = DurableToolInvocationRow
     remote = row.remote_operation
     async with database.session() as session:
@@ -114,7 +115,7 @@ async def _submitted_operation(database, config, scope, subject, job_id):
             .limit(1)
         )
         original = result.scalar_one_or_none()
-    if not original:
+    if not original and required:
         raise McpProtocolError("taskmesh_job_binding_not_found")
     return original
 
@@ -151,6 +152,47 @@ async def _binding(database, run_id, invocation, config, name, schema_digest):
         "arguments": arguments,
         "operation_id": operation_id(run_id, invocation.invocation_id),
     }
+    if name == "submit_job":
+        # 同一空间中的原计划跨 Run 串行认领，凭证轮转不能产生新意图。
+        normalized = {**arguments, "priority": arguments.get("priority") or "NORMAL",
+                      "cases": arguments.get("cases") or []}
+        payload["intent"] = canonical_json_digest([
+            scope["tenant_id"], scope["space_id"], scope["user_id"], config.server_id,
+            name, normalized,
+        ])
+        payload["deployment_id"] = config.deployment_id
+    if name in TASKMESH_WRITE_TOOLS:
+        from core.agent_platform import missions as ms, signal_ci
+        from uuid import UUID
+        async with database.session() as session:
+            submission = await session.get(WorkspaceAgentSubmissionRow, run_id)
+            mission_id = submission.configuration.get("regression") if submission else None
+            if mission_id or arguments.get("capability") == "ci-signal":
+                m = await session.get(ms.Mission, UUID(mission_id)) if mission_id else None
+                if not m or m.mission_kind != signal_ci.KIND or name != "submit_job":
+                    raise McpProtocolError("ci_intent_required")
+                frozen = m.definition_json["scope"]
+                if (str(m.owner_user_id) != scope["user_id"] or frozen["team"] != scope["space_id"]
+                        or frozen["server"] != config.server_id or frozen["deployment"] != config.deployment_id
+                        or arguments != signal_ci.arguments(frozen)):
+                    raise McpProtocolError("ci_intent_mismatch")
+                payload.update(mission=mission_id, intent=m.facts["intent"], source=frozen)
+    if name == "get_ci_evidence":
+        from core.persistence.models import WorkflowRunRow, WorkflowTaskEventRow
+        async with database.session() as session:
+            ci = await session.scalar(select(WorkflowRunRow.checkpoint["ci"]).join(
+                WorkflowTaskEventRow, WorkflowTaskEventRow.task_id == WorkflowRunRow.workflow_run_id
+            ).where(WorkflowTaskEventRow.platform_run_id == run_id))
+            if ci and ci["job_id"] != arguments["job_id"]:
+                raise McpProtocolError("ci_source_mismatch")
+        if not config.deployment_id:
+            raise McpProtocolError("taskmesh_deployment_required")
+        payload["deployment_id"] = config.deployment_id
+        original = await _submitted_operation(
+            database, config, scope, subject, arguments["job_id"], required=False
+        )
+        if original:
+            payload["submission_operation_id"] = original
     if name in TASKMESH_JOB_TOOLS:
         payload["submission_operation_id"] = await _submitted_operation(
             database,
@@ -176,7 +218,11 @@ def _wire_arguments(payload):
     arguments = dict(payload["arguments"])
     if payload["tool"] in TASKMESH_WRITE_TOOLS:
         arguments["operation_id"] = payload["operation_id"]
-    if payload["tool"] in TASKMESH_JOB_TOOLS:
+    if payload["tool"] == "get_ci_evidence":
+        arguments.update(deployment=payload["deployment_id"], **{
+            key: payload["scope"][key] for key in ("tenant_id", "space_id", "user_id")
+        })
+    if "submission_operation_id" in payload:
         arguments["submission_operation_id"] = payload["submission_operation_id"]
     return arguments
 
@@ -217,6 +263,15 @@ async def execute(
             database, run_context.run_id, invocation, config, name, schema_digest
         )
 
+        guard = getattr(run_context, "asset_guard", None)
+        expected = None
+        if guard:
+            expected = next((v for v in run_context.asset_mcp.values()
+                             if v["server"] == config.server_id and v["name"] == name), None)
+            if not expected or expected["schema"] != schema_digest or name in TASKMESH_WRITE_TOOLS:
+                raise McpProtocolError("remote_asset_unbound")
+            await guard(expected["local"])
+
         async def before_call():
             current, current_refs = await _binding(
                 database, run_context.run_id, invocation, config, name, schema_digest
@@ -226,6 +281,14 @@ async def execute(
             if name in TASKMESH_WRITE_TOOLS:
                 if invocation.idempotency_key != canonical_json_digest(payload):
                     raise McpProtocolError("taskmesh_approval_binding_mismatch")
+                if payload.get("mission"):
+                    from uuid import UUID
+                    from core.agent_platform import missions as ms, signal_ci
+                    async with database.session() as session:
+                        mission = await session.get(ms.Mission, UUID(payload["mission"]))
+                        actor = await ms.authority(session, mission)
+                        if not await signal_ci.released(session, actor, payload["source"], config):
+                            raise McpProtocolError("ci_release_unavailable")
                 persisted = await DurableToolInvocationService(
                     database
                 ).persist_remote_operation(
@@ -237,6 +300,8 @@ async def execute(
                     raise McpProtocolError("taskmesh_approval_claim_required")
                 context.before_side_effect()
             else:
+                if guard:
+                    await guard(expected["local"])
                 context.raise_if_cancelled()
 
         result = await client._call_authorized(
@@ -245,7 +310,7 @@ async def execute(
             _wire_arguments(payload),
             refs,
             timeout,
-            before_call=before_call,
+            before_call=before_call, expected=expected,
         )
         _raise_known_rejection(result)
         if name in TASKMESH_WRITE_TOOLS:
@@ -337,7 +402,7 @@ async def reconcile(
                     raise McpProtocolError("taskmesh_reconciliation_claim_required")
 
         result = await client._call_authorized(
-            name,
+            "get_submission" if name == "submit_job" else name,
             schema_digest,
             _wire_arguments(current),
             refs,
@@ -346,6 +411,13 @@ async def reconcile(
         )
         _check_result(result, name)
     content = result.text_parts[0]
+    if name == "submit_job":
+        proof = json.loads(content)
+        data = proof["data"]
+        if (proof["state"] != "OK" or data.get("submission") != _wire_arguments(current)
+                or not re.fullmatch("[0-9a-f]{64}", str(data.get("request_digest")))
+                or not data.get("job_status")):
+            return ProviderReconciliationResult.UNKNOWN
     size = len(content.encode("utf-8"))
     if size > output_limit:
         return ProviderReconciliationResult.UNKNOWN

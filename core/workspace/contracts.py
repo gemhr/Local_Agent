@@ -65,7 +65,14 @@ class RuntimeEdit(WorkspaceInput):
     enabled: bool
 
 
+class CIInvestigation(WorkspaceInput):
+    job_id: Annotated[int, Field(gt=0, strict=True)]
+    cluster: Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
+    revision: Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
+
+
 class AgentTask(WorkspaceInput):
+    regression: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     kind: Literal["AGENT"]
     request_id: UUID
     asset_version: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -86,6 +93,9 @@ class AgentTask(WorkspaceInput):
     def validate_target(self):
         if (self.sandbox and self.runtime_kind != "NATIVE") or (self.sandbox_files and not self.sandbox):
             raise ValueError("Sandbox 文件仅支持启用 Sandbox 的 Native 任务")
+        if self.regression and (self.runtime_kind != "NATIVE" or self.agent_id != "core_router"
+                                or self.asset_version or self.sandbox or self.runtime_instance_id):
+            raise ValueError("回归只允许 Native 审批入口")
         if self.asset_version:
             if (self.runtime_kind != "NATIVE" or self.sandbox or self.runtime_instance_id or self.config_id
                     or self.agent_id or self.agent_version or self.expected_revision):
@@ -168,6 +178,7 @@ class EvidenceTask(EvidenceDefinition):
 
 
 class GraphPublication(EvidenceDefinition):
+    signal_ci: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     kind: Literal["GRAPH"]
     graph: FixedGraph
     name: Name
@@ -175,6 +186,7 @@ class GraphPublication(EvidenceDefinition):
 
 
 class PublishedGraphTask(WorkspaceInput):
+    ci: CIInvestigation | None = Field(default=None, exclude_if=lambda v: v is None)
     kind: Literal["PUBLISHED_GRAPH"]
     workflow_id: UUID
     version: Annotated[str, Field(pattern="^[a-f0-9]{64}$")]

@@ -149,7 +149,7 @@ class WorkspaceTasks:
             options = {}
             if configuration.get("sandbox"):
                 options["sandbox_task"] = True
-            if evaluation is not None or payload.asset_version:
+            if evaluation is not None or payload.asset_version or payload.regression:
                 options["ordinary_chat"] = True
             if "runtime_target_id" in configuration:
                 options["before_dispatch"] = partial(
@@ -203,6 +203,18 @@ class WorkspaceTasks:
         if kind != payload.runtime_kind or (kind == "DSH" and binding is None and not personal):
             raise AgentApplicationError("RUNTIME_INSTANCE_UNAVAILABLE", "Runtime 实例不可用于此工作台任务")
         snapshot = {"runtime_kind": kind, "runtime_instance_id": payload.runtime_instance_id}
+        if payload.regression:
+            from core.agent_platform import missions as ms, signal_ci
+            mission = await session.get(ms.Mission, payload.regression)
+            cycle = await session.scalar(select(ms.Cycle).filter_by(mission_id=payload.regression, cycle_no=1))
+            if (not mission or not cycle or cycle.request_id != payload.request_id
+                    or mission.mission_kind != signal_ci.KIND or mission.owner_user_id != principal.user_id
+                    or mission.tenant_id != principal.tenant_id or mission.status != "WAITING"
+                    or mission.reason_code != "PENDING_APPROVAL"
+                    or mission.definition_json["scope"]["team"] != str(space_id)):
+                ms.deny("CI_INTENT_UNAVAILABLE")
+            await ms.authority(session, mission)
+            snapshot["regression"] = str(mission.mission_id)
         if payload.asset_version:
             from core.workspace import assets
             space = (await WorkspaceService.require_access_in_session(session, principal, space_id)).space

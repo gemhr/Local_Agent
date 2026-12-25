@@ -33,7 +33,7 @@ async def claim(db, owner, limit=16):
         due = M.next_check_at <= now
         event = mission_ci.unmatched(M).correlate(M).exists()
         receipts = (M.status == "BLOCKED") & M.reason_code.in_(("MISSION_BUDGET", "CHECK_LIMIT"))
-        business = receipts & event | (M.status.in_(("READY", "WAITING")) &
+        business = receipts & (M.mission_kind == ms.KIND) & event | (M.status.in_(("READY", "WAITING")) &
                                        (due | (event & M.wait_spec["retry"].astext.is_(None))))
         eligible = expired | (active & due) | business
         group = case((expired, 0), (active, 1), else_=2)
@@ -162,7 +162,15 @@ async def advance(db, service, ticket):
                 await task_loop.control_mission_child(s, task, now, stop=False)
                 start = task.workflow_run_id
         elif receipts or m.status in ("READY", "WAITING"):
-            await evaluate(s, m, now)
+            from core.agent_platform import signal_ci
+            if m.mission_kind == signal_ci.KIND:
+                if not receipts:
+                    try:
+                        await signal_ci.advance(s, m, now, service)
+                    except WorkspaceError as err:
+                        invalidate(s, m, err.code)
+            else:
+                await evaluate(s, m, now)
         if await s.scalar(select(func.clock_timestamp())) >= m.lease_until:
             raise StaleClaim()
         ms.release(m)

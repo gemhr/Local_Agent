@@ -314,6 +314,15 @@ async def test_taskmesh_write_and_links(clean_database, monkeypatch):
                     lease.run_id, row.invocation_id
                 )
                 assert row.committed_result is None
+            # 相同主体换 Run 并重新审批也不能绕过尚未确认的首次提交。
+            duplicate, _ = await _invoke(
+                database, principal, space, registry, governance, service, "submit_job", args,
+                decision=ApprovalDecisionValue.APPROVE, expected_error=ToolExecutionFailed,
+            )
+            assert duplicate.run_id != lease.run_id
+            async with database.session() as session:
+                second = await session.scalar(select(DurableToolInvocationRow).filter_by(run_id=duplicate.run_id))
+                assert second.remote_operation is None
             return
         await _invoke(
             database,
@@ -412,6 +421,10 @@ async def test_taskmesh_write_and_links(clean_database, monkeypatch):
         assert json.loads(status[0].output.content)["state"] == "OK"
         exchange = os.environ.get("WP2_MCP_EXCHANGE")
         if exchange:
+            # 已受理的外部 Job 独立于提交者的 Run。取消不能制造远端停止或安全结算。
+            control = DurableRunControlService(database)
+            await control.request_cancel(lease.run_id, "USER_CANCELLED")
+            assert await control.cancel_intent(lease.run_id)
             work = Path(exchange)
             (work / "agentcore-job.txt").write_text(str(job_id), encoding="ascii")
             ids = work / "agentcore-execution.json"

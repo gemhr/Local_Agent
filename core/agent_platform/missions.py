@@ -36,6 +36,20 @@ class Limits(BaseModel):
     no_progress: int = Field(288, ge=1, le=10000)
 
 
+class SignalWait(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: UUID
+    investigation: UUID
+    resource: int = Field(gt=0, strict=True)
+    case: str = Field(pattern=r"^(rx|tx)/(gain|offset)/[0-9]{1,2}$")
+    build: str = Field(pattern="^[a-f0-9]{64}$")
+    deadline_at: datetime
+    grant_until: datetime
+    interval_seconds: int = Field(300, ge=5, le=86400, strict=True)
+    limits: Limits = Field(default_factory=Limits)
+    consent: bool = Field(strict=True)
+
+
 class CreateMission(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: UUID
@@ -125,16 +139,27 @@ async def create(s, principal, space, body):
     if ("USER" not in principal.roles or not body.consent or not body.grant_until.tzinfo or not body.deadline_at.tzinfo
             or not now < body.grant_until <= body.deadline_at <= now+timedelta(days=90)):
         deny("MISSION_CONSENT_OR_TIME", 422)
-    scope = await assets(s, principal, space, str(body.instance_id), str(body.workflow_id), body.version)
+    from core.agent_platform import signal_ci
+    signal = isinstance(body, SignalWait)
+    scope = (await signal_ci.scope_for(s, principal, body) if signal else
+             await assets(s, principal, space, str(body.instance_id), str(body.workflow_id), body.version))
     limits = body.limits.model_dump()
     definition = dict(version=1, kind=KIND, scope=scope, goal="跟踪首次 CI 失败，人工修复后同环境同用例复测通过",
                       end="CONFIRMED_RETEST_PASS", triggers=["EXECUTION", "ACTION", "VERIFICATION"],
                       interval=body.interval_seconds, limits=limits, deadline=body.deadline_at.astimezone(UTC).isoformat())
+    if signal:
+        await lock_run_scope(s, "signal-mission/"+digest(scope))
+        if await s.scalar(select(Mission.mission_id).where(
+                Mission.owner_user_id == principal.user_id, Mission.mission_kind == signal_ci.KIND,
+                Mission.definition_json["scope"] == scope, Mission.status.not_in(TERMINAL))):
+            deny("CI_MISSION_EXISTS", 409)
+        definition.update(kind=signal_ci.KIND, goal="等待信号修复输入，人工审批后核对指定用例",
+                          end="VERIFIED_SIGNAL", triggers=["RELEASE_HINT"])
     key = uuid4()
     m = Mission(mission_id=key, tenant_id=principal.tenant_id, space_id=space, creator_user_id=principal.user_id,
         owner_user_id=principal.user_id, request_id=body.request_id, request_fingerprint=fingerprint,
-        definition_json=definition, definition_digest=digest(definition), definition_version=1, mission_kind=KIND,
-        subject_type="CI_INSTANCE", subject_id=str(body.instance_id), status="READY", revision=0, current_cycle_no=0,
+        definition_json=definition, definition_digest=digest(definition), definition_version=1, mission_kind=definition["kind"],
+        subject_type=signal_ci.KIND if signal else "CI_INSTANCE", subject_id=str(key) if signal else str(body.instance_id), status="READY", revision=0, current_cycle_no=0,
         control_epoch=1, fence=0, next_check_at=now, deadline_at=body.deadline_at, wait_spec={}, facts={},
         limits=limits, reserved=dict.fromkeys(limits, 0), spent=dict.fromkeys(limits, 0))
     s.add(m)
@@ -156,8 +181,11 @@ async def authority(s, m):
     d = m.definition_json
     if m.definition_version != 1 or d.get("version") != 1:
         deny("UNKNOWN_DEFINITION")
-    if (digest(d) != m.definition_digest or m.mission_kind != KIND or d["limits"] != m.limits
-            or m.subject_id != d["scope"]["instance_id"] or m.deadline_at.astimezone(UTC).isoformat() != d["deadline"]
+    from core.agent_platform import signal_ci
+    signal = m.mission_kind == signal_ci.KIND
+    if (digest(d) != m.definition_digest or m.mission_kind != d["kind"] or d["limits"] != m.limits
+            or (not signal and m.mission_kind != KIND)
+            or m.subject_id != (str(m.mission_id) if signal else d["scope"]["instance_id"]) or m.deadline_at.astimezone(UTC).isoformat() != d["deadline"]
             or not user or not g or g.revoked_at or not g.valid_from <= now < min(g.expires_at, m.deadline_at)
             or (g.tenant_id, g.space_id, g.owner_user_id, g.definition_digest, g.scope) != (
                 m.tenant_id, m.space_id, m.owner_user_id, m.definition_digest, d["scope"])):
@@ -168,6 +196,9 @@ async def authority(s, m):
         await owner_space(s, p, m.space_id)
     except AuthError:
         deny("OWNER_REVOKED")
+    if signal:
+        await signal_ci.source(s, p, g.scope["instance_id"])
+        return p
     if await assets(s, p, m.space_id, m.subject_id, g.scope["workflow_id"], g.scope["version"]) != g.scope:
         deny("MISSION_DRIFT")
     return p

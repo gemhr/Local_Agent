@@ -26,7 +26,7 @@ def summary(m):
 
 
 @router.post("", status_code=201)
-async def create(request: Request, principal: Actor, space_id: UUID, body: ms.CreateMission):
+async def create(request: Request, principal: Actor, space_id: UUID, body: ms.CreateMission | ms.SignalWait):
     worker = getattr(request.app.state, "mission_worker", None)
     if not worker or worker.done():
         ms.deny("MISSION_DISABLED", 503)
@@ -87,6 +87,45 @@ async def records(request: Request, principal: Actor, space_id: UUID, key: UUID,
             return events
         frames = [f"id: {e['sequence']}\ndata: {json.dumps(jsonable_encoder(e))}\n\n" for e in events]
         return Response("".join(frames), media_type="text/event-stream", headers={"Cache-Control":"no-store"})
+
+
+class ReleaseHint(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    event_id: UUID
+    build: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+@router.post("/{key}/release-hint")
+async def hint(request: Request, principal: Actor, space_id: UUID, key: UUID, body: ReleaseHint):
+    from core.agent_platform import signal_ci
+    async with request.app.state.workspace_service.database.transaction() as s:
+        m = await ms.owned(s, principal, space_id, key, True)
+        await ms.authority(s, m)
+        return await signal_ci.hint(s, m, body)
+
+
+@router.post("/{key}/regression")
+async def propose(request: Request, principal: Actor, space_id: UUID, key: UUID, body: Control):
+    from core.agent_platform import signal_ci
+    from core.workspace.contracts import AgentTask
+    async with request.app.state.workspace_service.database.transaction() as s:
+        m = await ms.owned(s, principal, space_id, key, True)
+        if m.mission_kind != signal_ci.KIND or m.status != "WAITING" or m.reason_code != "PENDING_APPROVAL":
+            ms.deny("CI_INTENT_UNAVAILABLE", 409)
+        await ms.authority(s, m)
+        scope = m.definition_json["scope"]
+        cycle = await s.scalar(select(ms.Cycle).filter_by(mission_id=key, cycle_no=1))
+        config = request.app.state.workspace_mcp.configs.get(scope["server"])
+        if not config or not await signal_ci.released(s, principal, scope, config):
+            ms.deny("CI_RELEASE_UNAVAILABLE")
+        tool = config.tool_mapping_for("submit_job")
+        if not tool or body.expected_revision != m.revision:
+            ms.deny("MISSION_STALE", 409)
+        task = AgentTask(kind="AGENT", request_id=cycle.request_id, regression=key,
+            runtime_kind="NATIVE", agent_id="core_router", agent_version="builtin-1",
+            input=f"仅申请一次 {tool.local_name} 定向回归，等待人工批准。参数为 "
+                  + json.dumps(signal_ci.arguments(scope)) + "。返回受理信息，不判定修复。")
+    return await request.app.state.workspace_tasks.launch_agent(principal, UUID(scope["team"]), task)
 
 
 @router.post("/{key}/{action}")

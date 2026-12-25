@@ -77,3 +77,11 @@ Skill 保存为 UTF-8 文本与最多 31 个 `references/**/*.md` 虚拟资源�
 提交任务使用 `asset_version`，不同时指定个人设备、Sandbox 或其他配置。图目标使用 `config_id`、`revision` 和 `version_id` 固定正式版本。允许单一正式目标或混合图。动态任务和 Mission 不接纳正式版本。图节点 `tools` 省略时采用版本授权上界，指定时只允许子集，空数组强制纯文本，读取引用须同时允许加载正文。旧配置保留原取证授权。含依赖且启用工具的步骤复用持久循环，每次最多 5 次模型及 5 次工具调用，预约输入 49152、输出 8192、合计 57344 Token，受整图 12 次模型、12 次工具和共享 Token 总量限制。审批等待只恢复原预留 Run。调查结果投影 `asset.investigation` 只接受同一 Run 的完整成功回执与输出中一致的 job_id、case_id、failure 和 evidence_id，附操作 ID 和回执摘要。其他文本不声明核实。存在已保存版本时禁止降级删除资产表。
 
 正式 MCP 资产要求运维在受信 HTTP 服务配置中指定稳定的 `deployment_id`（1 至 128 位字母、数字、点、下划线、加减号），重启后由管理员重新保存空间绑定。与端点摘要、server_id、初始化 name/version、TaskMesh 专属版本共同冻结。协议自报仅用于识别漂移，服务认证仍依赖受信配置和传输授权。身份变化或旧版本缺少身份时必须重新绑定、冻结和审核，不回填旧版本。普通未版本化连接沿用原合同。审批后启动前确定性拒绝保留原审批和领取，记录 NOT_COMMITTED、空 started_at 和安全错误码，不重试。已启动且结果不确定时沿用 UNKNOWN 对账。
+
+## TaskMesh 合成信号调查与定向回归
+
+部署端为同一个 workspace_managed TaskMesh server 指定稳定 deployment_id。按租户、团队空间、成员分别配置 get_ci_evidence 的 LOCAL_AGENT_MCP_READ_GRANTS 和 submit_job 的 LOCAL_AGENT_MCP_WRITE_GRANTS，禁止凭证跨主体复用。保留专用 get_submission 供系统按原操作只读恢复，不向模型开放。TaskMesh 操作员需独立配置来源和发布许可。撤销时同步禁用空间工具并在 TaskMesh 重载授权。
+
+团队审核 Native Agent 和 Skill 后发布 signal_ci 单步固定图，只授予来源读取和 Skill 工具。成员从已发布图提交 Job、Cluster 和 Revision。每空间每簇固定一个调查，修订变化要求人工复核。按 Next 读完同一快照才接纳失败证据。每步最多五次工具调用，超出上限的调查会暂停。来源数据和模型诊断均无写权限。
+
+在个人空间创建 SIGNAL_RELEASE_WAIT，引用自己已完成的团队调查、原失败资源和 Case、预期新摘要及限时授权。开启 LOCAL_AGENT_MISSION_SCHEDULER_ENABLED。所有者可向 Mission 的 release-hint 提交 event_id 和 build；该提示只触发重新查询。定时检查同样消耗预算。确认发布后需由成员申请 Native 回归并单独批准。审批后原提交失联时只查原 Operation，禁止换键重发。仅当独立结果吻合目标、输入、有效 Attempt 且安全结算后显示 VERIFIED。取消本地等待不代表远端已停止，物理资源以 TaskMesh 为准。

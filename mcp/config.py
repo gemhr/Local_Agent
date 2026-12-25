@@ -275,7 +275,7 @@ def _parse_server(server_id: object) -> McpServerConfig:
         ):
             raise McpConfigError("taskmesh_version_invalid")
         for mapping in tools:
-            if taskmesh_version and mapping.remote_name not in TASKMESH_WRITE_TOOLS | TASKMESH_JOB_TOOLS:
+            if taskmesh_version and mapping.remote_name not in TASKMESH_WRITE_TOOLS | TASKMESH_JOB_TOOLS | {"get_ci_evidence"}:
                 raise McpConfigError("taskmesh_tool_invalid")
             contract = (mapping.side_effect_kind, mapping.idempotency)
             if taskmesh_version and mapping.remote_name in TASKMESH_WRITE_TOOLS:

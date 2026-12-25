@@ -161,6 +161,8 @@ async def task_detail(database, application, workflow, authorization, principal,
             async with database.session() as session:
                 row = await session.get(Workflow, task_id)
                 data = row.checkpoint
+                if data.get("ci_evidence") and row.owner_user_id == principal.user_id:
+                    task["ci"] = data["ci_evidence"]
                 events = await session.scalars(select(WorkflowTaskEventRow).where(
                     WorkflowTaskEventRow.task_id == task_id, WorkflowTaskEventRow.sequence <= row.revision
                 ).order_by(WorkflowTaskEventRow.sequence))
@@ -187,6 +189,8 @@ async def task_detail(database, application, workflow, authorization, principal,
     async with database.session() as session:
         submission = await session.get(Agent, task_id)
         config = submission.configuration
+        if config.get("regression") and submission.owner_user_id == principal.user_id:
+            task["regression"] = config["regression"]
         if "asset" in config:
             from core.persistence.models import DurableToolInvocationRow as Tool
             tools = list(await session.scalars(select(Tool).filter_by(run_id=task_id).order_by(Tool.created_at)))

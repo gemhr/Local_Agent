@@ -133,6 +133,9 @@ def _register_server(
     policies: list[ToolPolicy] = []
     tool_names: list[str] = []
     for descriptor in discovery_result.tools:
+        if config.taskmesh_version and descriptor.remote_name == "get_submission":
+            # 仅原调用的恢复流程可以使用，禁止注册成模型工具。
+            continue
         mapping = config.tool_mapping_for(descriptor.remote_name)
         if mapping is None:
             return _failed(

@@ -46,7 +46,7 @@ type Release = {
 }
 type Workflow = { id: string; name: string; template_id: string; template_version: string; revision: number | null; draft: Draft | null; versions: Release[] }
 type TaskReceipt = { kind: string; status: string; run_id?: string; workflow_run_id?: string; events_url?: string; detail_url?: string }
-type GraphRelease = { name: string; workflow_id: string; version: string }
+type GraphRelease = { signal_ci?: boolean; name: string; workflow_id: string; version: string }
 
 function useQuery<T>({ api, space }: PageProps, path: string, enabled = true) {
   const [data, setData] = useState<T>()
@@ -577,6 +577,7 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
   const [graphName, setGraphName] = useState('')
   const graphId = useRef(crypto.randomUUID())
   const graphs = useQuery<GraphRelease[]>(props, 'workflow-graphs', mode === 'PUBLISHED_GRAPH')
+  const [signalCI,setSignalCI]=useState(false)
   const [graphVersion, setGraphVersion] = useState('')
   const published = graphs.data?.find(g => g.version === graphVersion)
   const loop = mode === 'DYNAMIC' || mode === 'GRAPH'
@@ -612,14 +613,16 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
 
   function publishGraph() {
     void save<GraphRelease>('workflow-graphs/publish', 'POST', {
-      kind: 'GRAPH', name: graphName, workflow_id: graphId.current, goal: input, targets, graph
+      kind: 'GRAPH', signal_ci:signalCI, name: graphName, workflow_id: graphId.current, goal: input, targets, graph
     }, release => { setGraphVersion(release.version); setMode('PUBLISHED_GRAPH'); graphs.reload() })
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (!canSubmit || busy || receipt || (mode === 'AGENT' && !personal && sandbox && runtime === 'NATIVE' && (readingFiles || fileError))) return
-    const payload = mode === 'PUBLISHED_GRAPH' && published ? {kind: mode, workflow_id: published.workflow_id, version: graphVersion, source}
+    const fields = new FormData(event.currentTarget)
+    const payload = mode === 'PUBLISHED_GRAPH' && published ? {kind: mode, workflow_id: published.workflow_id, version: graphVersion, source,
+        ...(published.signal_ci ? {ci:{job_id:Number(fields.get('job')),cluster:fields.get('cluster'),revision:fields.get('revision')}} : {})}
       : loop ? {kind: mode, source, goal: input, targets, graph: graphApproval || targets.some(t=>t.version_id) ? graph : undefined} : mode === 'WORKFLOW' && release && workflow ? {
       kind: mode, workflow_id: workflow.id, version: release.version,
       ...(release.requires_ci_input && { incident_id: incident.trim(), execution_id: execution.trim() }),
@@ -678,12 +681,18 @@ function TaskForm(props: PageProps & { catalog: Catalog; agents: Agent[]; runtim
             <option value="">请选择已发布版本</option>
             {graphs.data?.map(g => <option key={g.version} value={g.version}>{g.name} · {g.version.slice(0, 12)}</option>)}
           </select></label>
+          {published?.signal_ci && <>
+            <label>TaskMesh CI Job<input required name="job" type="number" min="1"/></label>
+            <label>故障簇摘要<input required name="cluster" pattern="[a-f0-9]{64}"/></label>
+            <label>簇修订摘要<input required name="revision" pattern="[a-f0-9]{64}"/></label>
+          </>}
           {graphs.error && <Banner tone="error">{graphs.error}</Banner>}
           <label>只读材料<textarea required rows={7} maxLength={4000} value={source} onChange={e => setSource(e.target.value)} /></label>
         </> : loop ? <>
           <label>核验目标<input required maxLength={4000} value={input} onChange={e => setInput(e.target.value)} /></label>
           {mode === 'GRAPH' && props.space.role !== 'MEMBER' && <>
             <label><input type="checkbox" checked={graphApproval} onChange={e => setGraphApproval(e.target.checked)} />首步需发起人审批（限空间管理员或所有者）</label>
+            <label><input type="checkbox" checked={signalCI} onChange={e=>setSignalCI(e.target.checked)} />TaskMesh 信号调查（单个固定版本、只读来源和团队技能）</label>
             <label>固定图名称<input maxLength={120} value={graphName} onChange={e => setGraphName(e.target.value)} /></label>
             <button type="button" className="button secondary" disabled={!canSubmit || busy || !input.trim() || !graphName.trim()}
               onClick={publishGraph}>发布固定图（不含材料）</button>

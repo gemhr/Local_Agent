@@ -307,6 +307,15 @@ class WorkspaceConfiguration:
                 if (agent.personal_runtime is not None or agent.base_agent_id != definition.agent_id
                         or agent.base_agent_version != definition.agent_version):
                     raise WorkspaceError("TASK_TARGET_DENIED", 409, "图仅允许已授权 Native 文本配置")
+            if payload.signal_ci:
+                if len(pins) != 1 or len(payload.graph.nodes) != 1 or payload.graph.visits != 1:
+                    raise WorkspaceError("CI_GRAPH_REQUIRED", 422, "CI 调查要求单步固定专业资产")
+                pin = next(iter(pins.values()))
+                if (not pin["skills"] or len(pin["tools"]) != 1 or not set(pin["tools"]) <= set(pin["allowed"])
+                        or "load_skill" not in pin["allowed"] or any(
+                            ref["name"] != "get_ci_evidence" or not ref["deployment"].get("taskmesh")
+                            for ref in pin["tools"].values())):
+                    raise WorkspaceError("CI_SOURCE_DENIED", 403, "CI 调查需要团队技能和专用只读来源")
             snapshot = dict(mode="graph", space_id=str(space_id), tenant_id=principal.tenant_id,
                             agent_version=definition.agent_version, lookup=("task_evidence_line" in definition.allowed_tools
                                 and any(not t.version_id for t in payload.targets)),
@@ -328,4 +337,5 @@ class WorkspaceConfiguration:
                 snapshot["mode"].astext == "graph", snapshot["space_id"].astext == str(space_id),
                 snapshot["tenant_id"].astext == principal.tenant_id).order_by(WorkflowVersionRow.workflow_id))
             return [dict(workflow_id=row.workflow_id[6:], version=row.workflow_version,
-                         name=row.definition_snapshot["graph_release"]["name"]) for row in rows]
+                         name=row.definition_snapshot["graph_release"]["name"],
+                         **({"signal_ci": True} if row.definition_snapshot["graph_release"].get("signal_ci") else {})) for row in rows]
