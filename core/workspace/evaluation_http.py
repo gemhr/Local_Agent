@@ -42,6 +42,12 @@ class DatasetCreate(WorkspaceInput):
     name: Name
 
 
+class CasePublish(WorkspaceInput):
+    request_id: UUID
+    version: Version
+    body: dict
+
+
 class DatasetPublish(WorkspaceInput):
     request_id: UUID
     version: Version
@@ -105,7 +111,9 @@ async def overview(request: Request, principal: Actor, space_id: UUID):
     _, binding, manage = scope
     return JSONResponse({
         "project": json.loads(response.body), "space_write": manage, "profiles": [
-            {"id": key, "label": profile.label, "online": profile.run["target"].get("kind") == "WORKSPACE_AGENTCORE"}
+            {"id": key, "label": profile.label, "online": profile.run["target"].get("kind") == "WORKSPACE_AGENTCORE",
+             "mode": {"WORKSPACE_AGENTCORE": "LIVE", "FIXTURE": "FIXTURE", "EVIDENCE_REPLAY": "EVIDENCE_REPLAY"}.get(
+                 profile.run["target"].get("kind"), "OTHER")}
             for key, profile in binding.profiles.items()
         ],
     }, headers={"X-Request-ID": response.headers["X-Request-ID"], "Cache-Control": "no-store"})
@@ -115,6 +123,16 @@ async def overview(request: Request, principal: Actor, space_id: UUID):
 async def evaluation_targets(request: Request, principal: Actor, space_id: UUID):
     await _scope(request, principal, space_id)
     return await available_targets(request.app.state, principal, space_id)
+
+
+class CancelRequest(WorkspaceInput):
+    request_id: UUID
+
+
+@router.post("/runs/{run_id}/cancel")
+async def cancel_pending(request: Request, principal: Actor, space_id: UUID, run_id: UUID, payload: CancelRequest):
+    scope = await _scope(request, principal, space_id, write=True)
+    return await _send(request, principal, scope, f"/runs/{run_id}/cancel", command=payload.request_id, body={})
 
 
 @router.post("/runs")
@@ -134,6 +152,65 @@ async def create_run(request: Request, principal: Actor, space_id: UUID, payload
     elif payload.execution is not None:
         raise WorkspaceError("EVALUATION_INVALID_REQUEST", 422, "当前配置不支持工作台执行目标")
     return await _send(request, principal, scope, "/runs", command=payload.request_id, body=body)
+
+
+class ReviewAction(WorkspaceInput):
+    request_id: UUID
+    body: dict
+
+
+@router.get("/cases/{resource_id}/versions/{version}/summary")
+async def case_summary(request: Request, principal: Actor, space_id: UUID, resource_id: UUID, version: Version):
+    return await _send(request, principal, await _scope(request, principal, space_id),
+                       f"/cases/{resource_id}/versions/{segment(version)}/summary")
+
+
+@router.get("/reviews")
+async def review_queue(request: Request, principal: Actor, space_id: UUID, page: Annotated[Page, Query()]):
+    return await _send(request, principal, await _scope(request, principal, space_id), "/reviews", page=page)
+
+
+@router.get("/reviews/{item_id}/adjudication-view")
+async def arbitration(request: Request, principal: Actor, space_id: UUID, item_id: UUID):
+    return await _send(request, principal, await _scope(request, principal, space_id),
+                       f"/reviews/{item_id}/adjudication-view")
+
+
+@router.get("/{resource}/records/{item_id}")
+async def review_record(request: Request, principal: Actor, space_id: UUID,
+                        resource: Literal["reviews", "calibrations"], item_id: UUID):
+    return await _send(request, principal, await _scope(request, principal, space_id), f"/{resource}/{item_id}")
+
+
+@router.post("/reviews/{item_id}/{action}")
+async def review_action(request: Request, principal: Actor, space_id: UUID, item_id: UUID,
+                        action: Literal["claim", "renew", "release", "annotations", "adjudications", "golden"],
+                        payload: ReviewAction):
+    scope = await _scope(request, principal, space_id)
+    return await _send(request, principal, scope, f"/reviews/{item_id}/{action}",
+                       command=payload.request_id, body=payload.body)
+
+
+@router.post("/governance/{resource}")
+async def create_review_record(request: Request, principal: Actor, space_id: UUID,
+                               resource: Literal["reviews", "calibrations"], payload: ReviewAction):
+    scope = await _scope(request, principal, space_id, write=True)
+    return await _send(request, principal, scope, f"/{resource}", command=payload.request_id, body=payload.body)
+
+
+@router.post("/cases")
+async def create_case(request: Request, principal: Actor, space_id: UUID, payload: DatasetCreate):
+    scope = await _scope(request, principal, space_id, write=True)
+    return await _send(request, principal, scope, "/cases", command=payload.request_id, body={"name": payload.name})
+
+
+@router.post("/cases/{resource_id}/versions")
+async def publish_case(request: Request, principal: Actor, space_id: UUID, resource_id: UUID, payload: CasePublish):
+    scope = await _scope(request, principal, space_id, write=True)
+    receipt = await _send(request, principal, scope, f"/cases/{resource_id}/versions", command=payload.request_id,
+                          body={"version": payload.version, "body": payload.body})
+    return JSONResponse({"id": str(resource_id), "version": payload.version}, receipt.status_code,
+                        headers={"Cache-Control": "no-store", "X-Request-ID": receipt.headers["X-Request-ID"]})
 
 
 @router.post("/datasets")

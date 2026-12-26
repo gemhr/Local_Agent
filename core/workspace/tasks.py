@@ -151,6 +151,8 @@ class WorkspaceTasks:
                 options["sandbox_task"] = True
             if evaluation is not None or payload.asset_version or payload.regression:
                 options["ordinary_chat"] = True
+            if evaluation is not None:
+                options["evaluation_read_only"] = True
             if "runtime_target_id" in configuration:
                 options["before_dispatch"] = partial(
                     self.runtime_bindings.require_dispatch, principal=principal, space_id=space_id,

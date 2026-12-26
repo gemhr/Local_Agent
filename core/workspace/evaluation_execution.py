@@ -49,7 +49,7 @@ class WorkerCommand(WorkspaceInput):
 
 def runtime_revision(settings):
     return canonical_payload_digest({
-        "runtime": "NATIVE", "backend": settings.llm_backend,
+        "runtime": "NATIVE", "harness": "direct-system-status.v1", "backend": settings.llm_backend,
         "provider": settings.remote_provider_kind, "model": settings.remote_model_name,
         "deployment_revision": settings.workspace_evaluation_runtime_revision,
     })
@@ -154,7 +154,7 @@ async def _principal(state, command):
         now = datetime.now(UTC)
         principal = Principal(user.id, user.subject, frozenset(row["roles"]), str(command.attempt), now,
                               now + timedelta(seconds=command.timeout_seconds + 30), tenant_id=row["tenant"])
-        await WorkspaceService.require_access_in_session(session, principal, space)
+        await WorkspaceService.require_write_access_in_session(session, principal, space, manage=True)
     return principal, space
 
 
@@ -186,6 +186,14 @@ async def worker_execution(request: Request):
         if submission is not None:
             if submission.space_id != space or submission.owner_user_id != principal.user_id or submission.configuration.get("evaluation") != link:
                 raise AuthError("WORKSPACE_EVALUATION_GRANT_DENIED", 403)
+            if command.query is not None:
+                replay = AgentTask(kind="AGENT", request_id=command.attempt, runtime_kind="NATIVE",
+                                   input=command.query, timeout_seconds=command.timeout_seconds, **command.config["target"])
+                expected = canonical_payload_digest({
+                    "space_id": str(space), **replay.model_dump(mode="json"), "evaluation": link,
+                })
+                if submission.request_digest != expected:
+                    raise WorkspaceError("WORKSPACE_REQUEST_CONFLICT", 409, "原评测身份已绑定不同输入")
             if not await state.workspace_tasks._admitted(session, submission):
                 return {"status": "UNKNOWN", "run_id": attempt}
     if submission is None:
@@ -210,6 +218,8 @@ async def _workflow_execution(state, principal, space, command):
     service = state.workflow_service
     if service is None:
         raise WorkspaceError("EVALUATION_TARGET_UNAVAILABLE", 503, "Workflow 执行服务未配置")
+    if command.query not in (None, "WORKFLOW_FIXED_INPUT"):
+        raise WorkspaceError("WORKSPACE_REQUEST_CONFLICT", 409, "已发布工作流只允许固定输入")
     target = command.config["target"]
     evaluation_link = canonical_payload_digest({
         "grant": command.config["seal"], "project": str(command.project),
@@ -253,8 +263,18 @@ async def _execution_result(state, attempt, platform_run):
             return {"status": "UNKNOWN", "run_id": attempt}
         status = journal_record_from_row(terminal).safe_payload.get("status")
         trace_id = terminal.trace_id
+        events = (await session.scalars(select(RuntimeEventJournalRow).where(
+            RuntimeEventJournalRow.run_id == platform_run, RuntimeEventJournalRow.event_type == "TOOL_COMPLETED",
+        ).order_by(RuntimeEventJournalRow.sequence))).all()
+        tools = []
+        for event in events:
+            payload = journal_record_from_row(event).safe_payload
+            tools.append({"tool_alias": payload.get("tool_name"), "frame_ref": event.step_id,
+                          "ordinal": event.sequence, "read_only": payload.get("tool_name") == "get_system_status",
+                          "state": "COMMITTED" if payload.get("succeeded") else "FAILED"})
         models = (await session.execute(select(RuntimeModelInvocationRow.provider_kind,
-             RuntimeModelInvocationRow.profile_identity).where(
+             RuntimeModelInvocationRow.profile_identity, RuntimeModelInvocationRow.usage_evidence,
+             RuntimeModelInvocationRow.started_at, RuntimeModelInvocationRow.completed_at).where(
                  RuntimeModelInvocationRow.run_id == platform_run, RuntimeModelInvocationRow.purpose == "DECISION"))).all()
     if status != "SUCCEEDED":
         return {"status": status if status in {"FAILED", "CANCELLED"} else "UNKNOWN",
@@ -266,6 +286,12 @@ async def _execution_result(state, attempt, platform_run):
     digest = hashlib.sha256(output.encode()).hexdigest()
     return {"status": "SUCCEEDED", "run_id": attempt, "trace_id": trace_id,
             "platform_run_id": platform_run,
-            "artifact_digest": digest, "answer": output,
-            "models": [{"provider": provider, "model_id": model} for provider, model in models]}
+            "artifact_digest": digest, "answer": output, "tools": tools,
+            "models": [{
+                "provider": provider, "model_id": model,
+                "elapsed_ms": int((end - start).total_seconds() * 1000) if start and end else None,
+                "usage": {key: (usage or {}).get(key) for key in (
+                    "input_tokens", "output_tokens", "total_tokens", "model_calls", "tool_calls", "retries", "cost_units",
+                )} if ((usage or {}).get("provider_usage") or {}).get("quality") == "ACTUAL" else None,
+            } for provider, model, usage, start, end in models]}
 

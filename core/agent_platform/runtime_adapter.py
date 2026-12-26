@@ -37,6 +37,7 @@ class RuntimeRequest:
     before_dispatch: Callable[..., Awaitable[None]] | None = field(default=None, repr=False)
     workspace_volume_generation: str | None = None
     ordinary_chat: bool = False
+    evaluation_read_only: bool = False
     sandbox_task: bool = False
     chat_model_profile: str | None = None
     chat_use_knowledge: bool = False
@@ -170,6 +171,7 @@ class NativeRuntimeAdapter:
             request.agent_id, request.input, _result_out=results, **self._chat_kwargs(request), **loop,
             **({"require_new_run": True} if request.require_new_run else {}),
             **({"ordinary_chat": True} if request.ordinary_chat else {}),
+            **({"evaluation_read_only": True} if request.evaluation_read_only else {}),
             **({"chat_model_profile": request.chat_model_profile} if request.chat_model_profile else {}),
             **({"chat_use_knowledge": True} if request.chat_use_knowledge else {}),
         )) as events:
