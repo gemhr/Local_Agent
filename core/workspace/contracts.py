@@ -75,6 +75,8 @@ class AgentTask(WorkspaceInput):
     regression: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     kind: Literal["AGENT"]
     request_id: UUID
+    skill_trial: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
+    logical_asset: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     asset_version: UUID | None = Field(default=None, exclude_if=lambda v: v is None)
     config_id: UUID | None = None
     expected_revision: Revision | None = None
@@ -94,10 +96,12 @@ class AgentTask(WorkspaceInput):
         if (self.sandbox and self.runtime_kind != "NATIVE") or (self.sandbox_files and not self.sandbox):
             raise ValueError("Sandbox 文件仅支持启用 Sandbox 的 Native 任务")
         if self.regression and (self.runtime_kind != "NATIVE" or self.agent_id != "core_router"
-                                or self.asset_version or self.sandbox or self.runtime_instance_id):
+                                or self.asset_version or self.logical_asset or self.sandbox or self.runtime_instance_id):
             raise ValueError("回归只允许 Native 审批入口")
-        if self.asset_version:
-            if (self.runtime_kind != "NATIVE" or self.sandbox or self.runtime_instance_id or self.config_id
+        if self.skill_trial and not self.asset_version:
+            raise ValueError("试用必须指定代表 Agent")
+        if self.asset_version or self.logical_asset:
+            if ((self.asset_version and self.logical_asset) or self.runtime_kind != "NATIVE" or self.sandbox or self.runtime_instance_id or self.config_id
                     or self.agent_id or self.agent_version or self.expected_revision):
                 raise ValueError("正式资产仅可使用固定 Native 版本")
             return self

@@ -33,7 +33,22 @@ class EvaluationProfile(WorkspaceInput):
         return self
 
 
+class ReleaseRequirement(WorkspaceInput):
+    profile: Identifier
+    dataset: dict[str, str]
+    policy: dict[str, str]
+    host: UUID | None = None
+
+
+class QualityExample(WorkspaceInput):
+    answers: list[Name]
+    criteria: Name
+
+
 class EvaluationBinding(WorkspaceInput):
+    quality_key_env: str | None = Field(default=None, pattern=r"^LOCAL_AGENT_QUALITY_KEY_[A-Z0-9_]+$")
+    quality_examples: dict[Name, QualityExample] = Field(default_factory=dict)
+    releases: dict[str, ReleaseRequirement] = Field(default_factory=dict)
     tenant: str = Field(min_length=1, max_length=64)
     space: UUID
     organization: UUID
@@ -129,6 +144,8 @@ class EvaluationClient:
                 response = await self.http.send(request, stream=True)
                 try:
                     status = response.status_code
+                    if status == 401 and route.startswith("/quality-runs/"):
+                        raise WorkspaceError("EVALUATION_ACCESS_DENIED", 403, "评测身份失效")
                     if status not in {200, 201, 202}:
                         self._reject(status, command is not None)
                     raw = bytearray()

@@ -1,5 +1,6 @@
 """Workspace 配置、版本发布和任务提交的 v1 HTTP 路由。"""
 
+from datetime import datetime
 from uuid import UUID
 from typing import Literal
 
@@ -9,7 +10,7 @@ from core.workspace.contracts import AgentConfig, AgentTask, AgentUpdate, TaskLa
 from core.workspace.contracts import RuntimeBind, RuntimeEdit, EvidenceTask, TaskCommand
 from core.workspace.contracts import GraphPublication, PublishedGraphTask
 from core.workspace.http import Actor
-from core.workspace import assets
+from core.workspace import assets, asset_routes, release_evaluation
 from mcp.workspace import WorkspaceMcpBinding
 
 router = APIRouter(prefix="/spaces/{space_id}", tags=["workspace execution"])
@@ -162,7 +163,8 @@ async def task_command(space_id: UUID, key: UUID, action: Literal["resume", "can
 
 
 @router.get("/assets")
-async def versions(space_id: UUID, principal: Actor, request: Request):
+async def versions(space_id: UUID, principal: Actor, request: Request, version: UUID | None = None,
+                   logical: UUID | None = None, before: int | None = None):
     from sqlalchemy import select
     async with request.app.state.workspace_configuration.database.session() as s:
         access = await assets.WorkspaceService.require_access_in_session(s, principal, space_id)
@@ -170,13 +172,51 @@ async def versions(space_id: UUID, principal: Actor, request: Request):
         if access.space.kind == "TEAM":
             query = query.join(assets.Review, assets.Review.published == assets.Version.id).where(
                 assets.Review.state == "PUBLISHED")
-        versions = [assets.view(v) for v in await s.scalars(query.order_by(assets.Version.created_at.desc()).limit(50))]
+        if version:
+            query = query.filter(assets.Version.id == version)
+        if logical:
+            query = query.filter(assets.Version.asset_id == logical)
+            if before is not None:
+                query = query.filter(assets.Version.number < before)
+        versions = [assets.view(v) for v in await s.scalars(query.order_by(assets.Version.number.desc(), assets.Version.id.desc()).limit(50))]
         reviews = []
         if access.can_manage_members:
             for r in await s.scalars(select(assets.Review).filter_by(space_id=space_id)):
                 reviews.append(dict(id=r.id, state=r.state, history=r.history, published=r.published,
                                     candidate=assets.view(await s.get(assets.Version, r.candidate))))
-        return dict(versions=versions, reviews=reviews)
+        routes = []
+        for row in await s.scalars(select(asset_routes.Route).filter_by(space_id=space_id)):
+            actual, role = asset_routes.selected(row, principal.user_id)
+            routes.append(dict(logical=row.asset_id, kind=row.kind, selected=actual, role=role,
+                               generation=row.generation, **(dict(row.routing, events=row.history)
+                               if access.can_manage_members else {})))
+        candidates = []
+        for c in await s.scalars(select(release_evaluation.Candidate).filter_by(space_id=space_id)):
+            v = await s.get(assets.Version, c.candidate)
+            if access.can_manage_members or v.owner_user_id == principal.user_id:
+                candidates.append(dict(candidate=assets.view(v), logical=c.asset_id, active=c.active,
+                                       evaluation={k:x for k,x in c.evaluation.items() if k != "roles"}))
+        return dict(versions=versions, reviews=reviews, candidates=candidates, routes=routes)
+
+
+@router.post("/assets/{key}/authorization")
+async def authorize_candidate(space_id: UUID, key: UUID, enabled: bool, principal: Actor, request: Request):
+    return await release_evaluation.grant(request.app.state, principal, space_id, key, enabled)
+
+
+@router.post("/assets/{key}/evaluations/{request_id}")
+async def evaluate_candidate(space_id: UUID, key: UUID, request_id: UUID, principal: Actor, request: Request):
+    return await release_evaluation.start(request.app.state, principal, space_id, key, request_id)
+
+
+@router.post("/assets/{key}/gate")
+async def release_gate(space_id: UUID, key: UUID, principal: Actor, request: Request):
+    return await release_evaluation.assess(request.app.state, principal, space_id, key)
+
+
+@router.post("/asset-routes")
+async def set_route(space_id: UUID, principal: Actor, request: Request, body: asset_routes.Change):
+    return await asset_routes.change(request.app.state, principal, space_id, body)
 
 
 @router.post("/assets")
@@ -188,11 +228,31 @@ async def freeze_asset(space_id: UUID, principal: Actor, request: Request, body:
 @router.post("/publications")
 async def submit_asset(space_id: UUID, principal: Actor, request: Request, body: assets.Submit):
     state = request.app.state
-    return await assets.submit(state.workspace_configuration, state.workspace_mcp, principal, space_id, body)
+    return await assets.submit(state.workspace_configuration, state.workspace_mcp, principal, space_id, body, state=state)
 
 
 @router.post("/publications/{key}/{action}")
-async def review_asset(space_id: UUID, key: UUID, action: Literal["approve", "reject", "revoke"],
+async def review_asset(space_id: UUID, key: UUID, action: Literal["approve", "reject"],
                        principal: Actor, request: Request):
     state = request.app.state
-    return await assets.decide(state.workspace_configuration, state.workspace_mcp, principal, space_id, key, action)
+    return await assets.decide(state.workspace_configuration, state.workspace_mcp, principal, space_id, key, action, state=state)
+
+
+@router.get("/run-quality")
+async def quality(space_id: UUID, principal: Actor, request: Request, logical: UUID | None = None,
+                  version: UUID | None = None, since: datetime | None = None, until: datetime | None = None,
+                  skill: UUID | None = None, role: str | None = None, source: str | None = None, before: UUID | None = None):
+    from core.workspace.run_quality import report
+    return await report(request.app.state, principal, space_id, logical, version, since, until, skill, role, source, before)
+
+
+@router.post("/run-quality/{run}/negative")
+async def negative_feedback(space_id: UUID, run: UUID, principal: Actor, request: Request):
+    from core.workspace.run_quality import negative
+    return await negative(request.app.state, principal, space_id, str(run))
+
+
+@router.post("/run-quality/{run}/review")
+async def review_failure(space_id: UUID, run: UUID, principal: Actor, request: Request, body: dict[str, str]):
+    from core.workspace.run_quality import review
+    return await review(request.app.state, principal, space_id, str(run), body)

@@ -760,6 +760,39 @@ class WorkspaceAssetVersionRow(PersistenceBase):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class WorkspaceReleaseRow(PersistenceBase):
+    __tablename__ = "workspace_asset_routes"
+    space_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    asset_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(8))
+    generation: Mapped[int] = mapped_column(Integer)
+    routing: Mapped[dict] = mapped_column(JSONB)
+    history: Mapped[list] = mapped_column(JSONB)
+
+
+class WorkspaceCandidateRow(PersistenceBase):
+    __tablename__ = "workspace_asset_candidates"
+    space_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    candidate: Mapped[UUID] = mapped_column(ForeignKey("workspace_asset_versions.id"), primary_key=True)
+    asset_id: Mapped[UUID] = mapped_column(Uuid)
+    project: Mapped[UUID] = mapped_column(Uuid)
+    active: Mapped[bool] = mapped_column(Boolean)
+    history: Mapped[list] = mapped_column(JSONB)
+    evaluation: Mapped[dict] = mapped_column(JSONB)
+
+
+class WorkspaceQualityDeliveryRow(PersistenceBase):
+    __tablename__ = "workspace_quality_deliveries"
+    run_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    project: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    projection: Mapped[str] = mapped_column(String(64), primary_key=True)
+    evidence: Mapped[dict] = mapped_column(JSONB)
+    next_attempt: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer)
+    receipt: Mapped[dict | None] = mapped_column(JSONB)
+
+
 class WorkspacePublicationRow(PersistenceBase):
     __tablename__ = "workspace_asset_publications"
     __table_args__ = (
@@ -783,6 +816,7 @@ class WorkspacePublicationRow(PersistenceBase):
     kind: Mapped[str] = mapped_column(String(8))
     request_id: Mapped[UUID] = mapped_column(Uuid)
     candidate: Mapped[UUID] = mapped_column(Uuid)
+    legacy: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     applicant: Mapped[UUID] = mapped_column(Uuid)
     reviewer: Mapped[UUID | None] = mapped_column(Uuid)
     published: Mapped[UUID | None] = mapped_column(Uuid)
@@ -2091,6 +2125,9 @@ CANONICAL_TABLES = (
     "space_members",
     "spaces",
     "workspace_agents",
+    "workspace_asset_routes",
+    "workspace_asset_candidates",
+    "workspace_quality_deliveries",
     "workspace_asset_versions",
     "workspace_asset_publications",
     "workspace_workflows",

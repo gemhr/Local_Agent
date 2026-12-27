@@ -37,6 +37,7 @@ class RuntimeRequest:
     before_dispatch: Callable[..., Awaitable[None]] | None = field(default=None, repr=False)
     workspace_volume_generation: str | None = None
     ordinary_chat: bool = False
+    asset_task: bool = False
     evaluation_read_only: bool = False
     sandbox_task: bool = False
     chat_model_profile: str | None = None
@@ -160,7 +161,7 @@ class NativeRuntimeAdapter:
         started = False
         terminal_control = None
         loop = {}
-        if request.sandbox_task:
+        if request.sandbox_task or request.asset_task:
             from core.runtime.agent_loop.contracts import LOOP_POLICY_V2, LoopPolicyV2
 
             loop = {"execution_policy": LOOP_POLICY_V2, "loop_policy": LoopPolicyV2(

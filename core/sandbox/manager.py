@@ -95,7 +95,7 @@ class SandboxManager:
     async def _dependencies(self):
         async with self.database.session() as s:
             revisions = set((await s.scalars(text("SELECT version_num FROM alembic_version"))).all())
-            if revisions not in ({"0060_sandbox_manager"}, {"0065_workspace_asset_versions"}):
+            if revisions not in ({"0060_sandbox_manager"}, {"0065_workspace_asset_versions"}, {"0066_workspace_releases"}):
                 raise SandboxError("SANDBOX_DATABASE_SCHEMA_MISMATCH")
             indexes = set((await s.scalars(text(
                 "SELECT i.relname FROM pg_index p JOIN pg_class i ON i.oid = p.indexrelid "

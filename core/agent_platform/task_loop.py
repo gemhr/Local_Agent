@@ -104,7 +104,12 @@ async def create_task_in_transaction(s, service, principal, space_id, payload, *
         for target in catalog.values():
             if target.get("version_id"):
                 from core.workspace.assets import Version
-                data = (await s.get(Version, UUID(target["version_id"]))).snapshot
+                from core.persistence.models import SpaceRow
+                from core.workspace.asset_routes import admission
+                selected = await s.get(Version, UUID(target["version_id"]))
+                state.setdefault("routes", {})[str(selected.id)] = await admission(
+                    s, await s.get(SpaceRow, space_id), principal.user_id, selected)
+                data = selected.snapshot
                 target.update(role=data["name"], instructions=data["instructions"])
                 continue
             agent = await s.get(WorkspaceAgentRow, UUID(target["config_id"]))

@@ -675,7 +675,7 @@ class RemoteLLMEngine:
                             if not saw_finish:
                                 yield Finish()
                             break
-                        for delta in self._normalize_sse_data(data):
+                        for delta in self._normalize_sse_data(data, getattr(run_context, "release_model", None)):
                             if isinstance(delta, (TextDelta, ToolCallDelta)):
                                 output_started = True
                                 if first_delta_at is None:
@@ -796,7 +796,7 @@ class RemoteLLMEngine:
             )
 
     @staticmethod
-    def _normalize_sse_data(data: str) -> tuple[ProviderDelta, ...]:
+    def _normalize_sse_data(data: str, release_model: str | None = None) -> tuple[ProviderDelta, ...]:
         try:
             payload = json.loads(data)
         except (TypeError, ValueError):
@@ -814,6 +814,13 @@ class RemoteLLMEngine:
                 provider_responded=True,
             )
         deltas: list[ProviderDelta] = []
+        if release_model and payload.get("model") != release_model:
+            raise RemoteLLMError(
+                "Release evaluation response model is absent or inconsistent",
+                model_failure_category="PROVIDER_PROTOCOL_ERROR",
+                safe_error_code="PROVIDER_PROTOCOL_ERROR",
+                provider_responded=True,
+            )
         observer = provider_response_observer.get()
         if observer is not None:
             # 仅采集 Provider 原始响应的身份/usage；不复制 requested identity。

@@ -1,6 +1,7 @@
 """冻结评测目标，并由受限后台调用复用 Workspace 正常接纳。"""
 
 import hashlib
+import json
 import hmac
 import time
 from datetime import UTC, datetime, timedelta
@@ -181,6 +182,13 @@ async def worker_execution(request: Request):
             "evaluation_run": str(command.run), "attempt": attempt, "case": str(command.case),
             "case_version": command.case_version, "project": str(command.project)}
     db = state.workspace_service.database
+    if "asset" in command.config:
+        from core.workspace.release_evaluation import identity, require
+        from core.persistence.models import SpaceRow
+        async with db.session() as s:
+            actual = await identity(s, state, await s.get(SpaceRow, space), UUID(command.config["target"]["asset_version"]))
+            require(actual == command.config["asset"] and canonical_payload_digest(actual) == link["definition_digest"])
+            link.update(asset=actual, command=command.config["command"])
     async with db.session() as session:
         submission = await session.get(WorkspaceAgentSubmissionRow, attempt)
         if submission is not None:
@@ -254,6 +262,31 @@ async def _execution_result(state, attempt, platform_run):
     db = state.workspace_service.database
     async with db.session() as session:
         control = await session.get(RunControlRow, platform_run) if platform_run else None
+        actual = {}
+        submission = await session.get(WorkspaceAgentSubmissionRow, platform_run)
+        pin = (submission.configuration.get("asset") or {}) if submission else {}
+        if pin.get("release") and control and control.state == "CLOSED":
+            from core.persistence.models import RuntimeLoopFrameRow as Frame, RuntimeLoopIterationRow as Iteration
+            frame = await session.scalar(select(Frame).filter_by(run_id=platform_run, frame_role="ROOT"))
+            if not frame or frame.execution_policy != "durable-agent-loop.v2" or frame.pinned_config.get("skills", {}) != pin["skills"]:
+                return {"status":"UNKNOWN","run_id":attempt}
+            loads = []
+            for iteration in await session.scalars(select(Iteration).filter_by(frame_id=frame.frame_id, state="OBSERVED")):
+                if canonical_payload_digest(iteration.observation) != iteration.observation_digest:
+                    return {"status":"UNKNOWN","run_id":attempt}
+                for call, result in zip(iteration.assistant_record["tool_calls"], iteration.observation["results"], strict=True):
+                    tool = call["function"]["name"]
+                    if tool not in ("load_skill", "read_skill_resource") or result["result"]["outcome"] != "SUCCEEDED":
+                        continue
+                    item = json.loads(result["result"]["content"])
+                    reference = frame.pinned_config["skills"][item["name"]]
+                    if (call["id"] != result["call_id"] or item["frame_id"] != frame.frame_id
+                            or item["sha256"] != reference["files"][item["relative_path"]]
+                            or item["sha256"] != hashlib.sha256(item["content"].encode()).hexdigest()):
+                        return {"status":"UNKNOWN","run_id":attempt}
+                    loads.append(dict(tool=tool, id=reference["id"], digest=reference["digest"],
+                                      resource=item["sha256"], frame=frame.frame_id))
+            actual = dict(asset=pin["release"], frame=frame.frame_id, loads=loads)
         if control is None:
             return {"status": "UNKNOWN", "run_id": attempt}
         if control.state != "CLOSED":
@@ -270,7 +303,7 @@ async def _execution_result(state, attempt, platform_run):
         for event in events:
             payload = journal_record_from_row(event).safe_payload
             tools.append({"tool_alias": payload.get("tool_name"), "frame_ref": event.step_id,
-                          "ordinal": event.sequence, "read_only": payload.get("tool_name") == "get_system_status",
+                          "ordinal": event.sequence, "read_only": payload.get("tool_name") in ("get_system_status", "load_skill", "read_skill_resource"),
                           "state": "COMMITTED" if payload.get("succeeded") else "FAILED"})
         models = (await session.execute(select(RuntimeModelInvocationRow.provider_kind,
              RuntimeModelInvocationRow.profile_identity, RuntimeModelInvocationRow.usage_evidence,
@@ -285,7 +318,7 @@ async def _execution_result(state, attempt, platform_run):
         return {"status": "UNKNOWN", "run_id": attempt, "trace_id": trace_id}
     digest = hashlib.sha256(output.encode()).hexdigest()
     return {"status": "SUCCEEDED", "run_id": attempt, "trace_id": trace_id,
-            "platform_run_id": platform_run,
+            "platform_run_id": platform_run, **actual,
             "artifact_digest": digest, "answer": output, "tools": tools,
             "models": [{
                 "provider": provider, "model_id": model,

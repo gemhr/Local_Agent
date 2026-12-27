@@ -54,6 +54,7 @@ function useQuery<T>({ api, space }: PageProps, path: string, enabled = true) {
   const [revision, setRevision] = useState(0)
   useEffect(() => {
     if (!enabled) return
+    setError('')
     const request = new AbortController()
     api.execution<T>(space.id, path, request.signal).then(
       result => { if (!request.signal.aborted) setData(result) },
@@ -784,7 +785,91 @@ type AssetVersion = {
   id: string; asset_id: string; number: number; digest: string; kind: 'SKILL' | 'AGENT'
   snapshot: {name: string; description?: string; content?: Record<string,string>; target?: string; skills?: object; tools?: object}
 }
-type Directory = { versions: AssetVersion[]; reviews: {id:string; state:string; candidate:AssetVersion; history:unknown}[] }
+type AssetRoute = {logical:string; selected?:string; generation:number; role:string; stable?:string; canary?:string; enabled?:boolean; members?:string[]; history?:string[]}
+type Candidate = {candidate:AssetVersion; active:boolean; evaluation:{status?:string; runs?:Record<string,string>; reasons?:string[]; gate_id?:string; cases?:unknown[]}}
+type Directory = { routes:AssetRoute[]; candidates:Candidate[]; versions: AssetVersion[]; reviews: {id:string; state:string; candidate:AssetVersion; history:unknown}[] }
+
+type FailureReview = {item:string;result?:string;issue:string;case?:{entity_id:string};target?:{version:string;entity_id:string}}
+type QualityRun = {
+  skills:string[]; run:string; version:string; logical:string; role:string; sample:string; status:string; business:string
+  seconds:number|null; started:string; tools:number; tool_failures:number; retries:number; calls:number; measured:number
+  denied:number; approval_denied:number; technical_failure:boolean; timed_out:boolean; tokens:number|null; reasons:string[]
+  current_observation:string|null; current_result:string|null
+  evidence:{id:string;input:string;answer:string;criteria:string}[]
+  quality:{outcome:string;verdict:string;reason:string}[]
+  deliveries:({reviews?:Record<string,FailureReview>}|null)[]
+}
+
+function QualityPanel(props:PageProps) {
+  const [filter,setFilter]=useState('')
+  const [cursor,setCursor]=useState('')
+  const [selected,setSelected]=useState('')
+  const q=useQuery<{available:boolean;items:QualityRun[];next?:string}>(props,'run-quality?'+filter+cursor)
+  const action=useMutation(props)
+  const items=q.data?.items??[]
+  const groups=new Map<string,QualityRun[]>()
+  for(const row of items){
+    const key=[row.version,row.role,row.sample].join(' · ')
+    groups.set(key,[...(groups.get(key)??[]),row])
+  }
+  const ratio=(a:number,b:number)=>b?(100*a/b).toFixed(1)+'%':'—'
+  const row=items.find(x=>x.run===selected)
+  const ev=row?.current_observation?row.evidence.find(x=>x.id===row.current_observation):row?.evidence[0]
+  const sampled=items.filter(i=>i.sample==='RANDOM'||i.sample==='TARGETED').length
+  const none=items.filter(i=>i.sample==='NONE').length
+  const submit=(verb:string,data:object)=>void action.save('run-quality/'+selected+'/'+verb,'POST',data,q.reload)
+  return <details>
+    <summary>版本质量与失败回流</summary>
+    <form onSubmit={event=>{
+      event.preventDefault()
+      const params=new URLSearchParams()
+      new FormData(event.currentTarget).forEach((v,k)=>{if(v)params.set(k,['since','until'].includes(k)?new Date(String(v)).toISOString():String(v))})
+      setFilter(params.toString());setCursor('');setSelected('');q.reload()
+    }}>
+      <label>Agent 逻辑 ID<input name="logical"/></label><label>执行版本<input name="version"/></label>
+      <label>Skill 版本<input name="skill"/></label>
+      <label>开始<input type="datetime-local" name="since"/></label><label>截止<input type="datetime-local" name="until"/></label>
+      <select name="role" aria-label="流量"><option value="">所有流量</option><option>STABLE</option><option>CANARY</option></select>
+      <select name="source" aria-label="样本来源"><option value="">全部来源</option><option>RANDOM</option><option>TARGETED</option><option>NONE</option></select>
+      <button>查询质量</button>
+    </form>
+    <p role="alert">{action.error||q.error||(q.data&&!q.data.available?'部分或全部运行当前无法核验，未知项未计入抽样。':'')}</p>
+    <p>本页 {items.length} 次运行，按版本、角色和来源分组。定向样本不代表全量，— 表示无数据。</p>
+    <p>本页确认抽样 {sampled} · 确认未抽样 {none} · 无法核验 {items.length-sampled-none}</p>
+    {q.data?.next && !items.length && <p>本页没有匹配记录，仍有后续运行。请继续查询下一页。</p>}
+    {[...groups].map(([k,rs])=>{
+      const end=rs.filter(r=>r.seconds!==null)
+      const judged=rs.filter(r=>['PASS','FAIL'].includes(r.business))
+      const sum=(f:(r:QualityRun)=>number)=>rs.reduce((n,r)=>n+f(r),0)
+      const rate=(f:(r:QualityRun)=>boolean)=>ratio(end.filter(f).length,end.length)
+      return <article key={k}><strong>{k}</strong>
+        <p>运行 {rs.length} · 活动 {rs.length-end.length} · 终态 {end.length} · 完成 {rate(r=>r.status==='SUCCEEDED')} · 技术失败 {rate(r=>r.technical_failure)} · 超时 {rate(r=>r.timed_out)} · 取消 {rate(r=>r.status.startsWith('CANCEL'))} · UNKNOWN {rs.filter(r=>r.status==='UNKNOWN').length}</p>
+        <p>抽样 {rs.filter(r=>r.sample==='RANDOM'||r.sample==='TARGETED').length} · 业务成功 {ratio(judged.filter(r=>r.business==='PASS').length,judged.length)} · 业务失败 {judged.filter(r=>r.business==='FAIL').length} · 可判定覆盖 {ratio(judged.length,end.length)} · 工具失败 {ratio(sum(r=>r.tool_failures),sum(r=>r.tools))} · 审批拒绝 {sum(r=>r.approval_denied)} · 权限拒绝 {sum(r=>r.denied)}</p>
+        <p>已知 Token {sum(r=>r.measured)?sum(r=>r.tokens??0):'—'} · 调用覆盖 {ratio(sum(r=>r.measured),sum(r=>r.calls))} · 平均秒数 {end.length?(sum(r=>r.seconds??0)/end.length).toFixed(2):'—'} · 重试 {sum(r=>r.retries)}</p>
+        {rs.map(r=><button key={r.run} onClick={()=>setSelected(r.run)}>运行详情 {r.run} · {r.status} / {r.business}</button>)}
+      </article>
+    })}
+    {q.data?.next&&<button onClick={()=>setCursor('&before='+q.data?.next)}>下一页</button>}
+    {row&&<article key={selected}><h3>异常与运行证据</h3>
+      <p>{row.started} · {row.logical} / {row.version} · {row.run} · {row.seconds} 秒 · 已加载 Skill {row.skills.join(", ")||"无"}</p>
+      <p>{row.quality.map(x=>[x.outcome,x.verdict,x.reason].join(' ')).join(' · ')}</p>
+      <p>{ev?.input?[ev.input,ev.answer,ev.criteria].join(' / '):'暂无授权正文'}</p>
+      <button disabled={action.busy} onClick={()=>submit('negative',{})}>负反馈</button>
+      {props.space.can_manage_members&&[...row.reasons,...(row.business==='FAIL'&&ev?.input&&row.current_result?['JUDGE_FAIL']:[])].map(issue=>{
+        const review=row.deliveries.map(d=>d?.reviews?.[issue]).find(v=>v&&(issue!=='JUDGE_FAIL'||v.result===row.current_result))
+        const request=issue==='JUDGE_FAIL'?{issue,result:row.current_result}:{issue}
+        return <div key={issue}>{issue} {review?<>
+          <span>候选 {review.item}</span>
+          {review.case?<p>已发布 Case {review.case.entity_id} · 回归集 {review.target?.entity_id} / {review.target?.version} · 来源 {row.run}</p>:
+            ev?.input&&<form onSubmit={e=>{e.preventDefault();submit('review',{...request,expected:new FormData(e.currentTarget).get('expected')})}}>
+              <label>确认期望 {issue}<input required name="expected"/></label>
+              <button disabled={action.busy}>确认并发布回归集 {issue}</button>
+            </form>}
+        </>:<button disabled={action.busy} onClick={()=>submit('review',request)}>创建候选 {issue}</button>}</div>
+      })}
+    </article>}
+  </details>
+}
 
 export function AssetsPage({api, space}: PageProps) {
   const personal = space.kind === 'PERSONAL'
@@ -795,7 +880,12 @@ export function AssetsPage({api, space}: PageProps) {
   const [input, setInput] = useState('')
   const [editing, setEditing] = useState<AssetVersion>()
   const [refresh, setRefresh] = useState(0)
-  const local = useQuery<Directory>({api,space}, 'assets')
+  const [filter, setFilter] = useState('')
+  const [lookup, setLookup] = useState('')
+  const [host,setHost]=useState('')
+  const [members, setMembers] = useState('')
+  const [reason, setReason] = useState('')
+  const local = useQuery<Directory>({api,space}, 'assets'+lookup)
   const agents = useQuery<Agent[]>({api,space}, 'agents', personal)
   const target = teams.find(t => t.id === team) ?? space
   const deps = useQuery<Directory>({api,space:target}, 'assets?refresh='+refresh)
@@ -811,6 +901,7 @@ export function AssetsPage({api, space}: PageProps) {
   const content = editing?.snapshot.content
   return <section className="panel">
     <h2>资产发布</h2>
+    {!personal&&<QualityPanel key={space.id} api={api} space={space}/>}
     <p role="status">{error || publish.error || local.error || deps.error || tools.error || message}</p>
     {personal && <>
       <form key={editing?.id ?? 'new'} onSubmit={e => {
@@ -845,18 +936,52 @@ export function AssetsPage({api, space}: PageProps) {
         <button className="button primary" disabled={busy}>冻结 Agent 版本</button>
       </form>
     </>}
+    {!personal && <>
+      <h3>候选评测与质量门禁</h3>
+      {local.data?.candidates.filter(c=>c.active).map(({candidate:v,evaluation:q})=><article key={v.id} data-candidate={v.id}>
+        <strong>{v.snapshot.name} · v{v.number} · {q.status ? '历史回执 '+q.status+'（放量前实时核验）' : '已授权'}</strong>
+        <p>{v.id} · {q.gate_id || '尚无门禁回执'} {q.reasons?.join(' / ')}</p>
+        {Object.entries(q.runs || {}).map(([side,id])=><Link key={side} to={'/evaluations?space='+space.id+'&evalRun='+id}>{side==='identity'?'候选':'基线'}报告 · {id} </Link>)}
+        {q.cases && <details><summary>逐案结果</summary><pre>{JSON.stringify(q.cases,null,2)}</pre></details>}
+        {space.can_manage_members && <><button disabled={busy} onClick={()=>void save('assets/'+v.id+'/evaluations/'+crypto.randomUUID(),'POST',{},done)}>发起候选评测</button>
+          <button disabled={busy || !q.runs?.identity} onClick={()=>void save('assets/'+v.id+'/gate','POST',{},done)}>核验质量门禁</button></>}
+      </article>)}
+      <h3>生效版本</h3>
+      {local.data?.routes.map(r=><article key={r.logical}>
+        <p>{r.logical} · 第 {r.generation} 代 · 本人 {r.selected ? r.role+' '+r.selected : '尚未上线'}</p>
+        {space.can_manage_members && <p>稳定 {r.stable || '暂无'} · 灰度 {r.canary || '暂无'} {r.enabled?'已启用':'停用'} · {r.members?.join(', ')}</p>}
+      </article>)}
+      {space.can_manage_members && <><label>灰度成员 UUID（逗号分隔）<input value={members} onChange={e=>setMembers(e.target.value)}/></label>
+      <label>变更原因<input value={reason} onChange={e=>setReason(e.target.value)}/></label></>}
+    </>}
     <h3>版本与依赖</h3>
+    <label>版本或逻辑资产 UUID<input value={filter} onChange={e=>setFilter(e.target.value.trim())}/></label>
+    <button onClick={()=>setLookup(filter?'?version='+encodeURIComponent(filter):'')}>精确查找</button>
+    <button onClick={()=>setLookup(filter?'?logical='+encodeURIComponent(filter):'')}>版本历史</button>
+    {lookup.startsWith('?logical=') && local.data?.versions.length===50 && <button onClick={()=>setLookup(lookup.split('&')[0]+'&before='+local.data?.versions[49].number)}>更早版本</button>}
     <label>运行输入<textarea value={input} onChange={e=>setInput(e.target.value)}/></label>
     {run && <Link to={taskHref('AGENT',run,space.id)}>查看任务详情</Link>}
-    {local.data?.versions.map(v=><article key={v.id}>
+    {local.data?.versions.map(v=><article key={v.id} data-version={v.id}>
       <details><summary>{v.kind} · {v.snapshot.name} v{v.number}</summary><pre>{JSON.stringify(v,null,2)}</pre></details>
       {personal && v.kind==='SKILL' && <button onClick={()=>setEditing(v)}>编辑新版本</button>}
-      {personal && team && (!v.snapshot.target || v.snapshot.target===team) && <button disabled={publish.busy} onClick={()=>void publish.save('publications','POST',{candidate:v.id,request_id:crypto.randomUUID()},()=>setMessage('已提交团队审核'))}>提交团队审核</button>}
-      {v.snapshot.target===space.id && <button disabled={busy || !input.trim()} onClick={()=>void save<TaskReceipt>('tasks','POST',{kind:'AGENT',request_id:crypto.randomUUID(),asset_version:v.id,input,runtime_kind:'NATIVE'},r=>setRun(r.run_id!))}>运行此版本</button>}
+      {personal && team && (!v.snapshot.target || v.snapshot.target===team) && <>
+        <button disabled={publish.busy} onClick={()=>void publish.save('assets/'+v.id+'/authorization?enabled=true','POST',{},done)}>授权团队评测</button>
+        <button disabled={publish.busy} onClick={()=>void publish.save('assets/'+v.id+'/authorization?enabled=false','POST',{},done)}>撤回授权</button>
+        <button disabled={publish.busy} onClick={()=>void publish.save('publications','POST',{candidate:v.id,request_id:crypto.randomUUID()},done)}>提交团队审核</button>
+      </>}
+      {!personal && space.can_manage_members && (Object.entries({claim:'认领存量',canary:'设置灰度',pause:'暂停灰度',resume:'恢复灰度',promote:'提升稳定',rollback:'回滚',revoke:'紧急撤销'})).map(([action,label])=>
+        <button key={action} disabled={busy || !reason.trim()} onClick={()=>void save('asset-routes','POST',{version:v.id,action,reason,
+          request_id:crypto.randomUUID(), generation:local.data?.routes.find(r=>r.logical===v.asset_id)?.generation??0,
+          members:action==='canary'?members.split(',').map(x=>x.trim()).filter(Boolean):[]},done)}>{label}</button>)}
+      {!personal && v.kind==='SKILL' && local.data?.routes.some(r=>r.selected===v.id&&r.role==='CANARY') && <>
+        <label>已评测代表 Agent UUID<input value={host} onChange={e=>setHost(e.target.value)}/></label>
+        <button disabled={busy||!input.trim()||!host.trim()} onClick={()=>void save<TaskReceipt>('tasks','POST',{kind:'AGENT',request_id:crypto.randomUUID(),asset_version:host,skill_trial:v.id,input,runtime_kind:'NATIVE'},r=>setRun(r.run_id!))}>试用灰度 Skill</button>
+      </>}
+      {v.snapshot.target===space.id && (personal || local.data?.routes.some(r=>r.selected===v.id)) && <button disabled={busy || !input.trim()} onClick={()=>void save<TaskReceipt>('tasks','POST',{kind:'AGENT',request_id:crypto.randomUUID(),asset_version:v.id,input,runtime_kind:'NATIVE'},r=>setRun(r.run_id!))}>运行此版本</button>}
     </article>)}
-    {local.data?.reviews.map(r=><article key={r.id}>
+    {local.data?.reviews.map(r=><article key={r.id} data-review={r.candidate.id}>
       <details><summary>审核 · {r.candidate.snapshot.name} · {r.state}</summary><pre>{JSON.stringify(r,null,2)}</pre></details>
-      {(r.state==='PENDING_REVIEW'?['approve','reject']:r.state==='PUBLISHED'?['revoke']:[]).map(action=>
+      {(r.state==='PENDING_REVIEW'?['approve','reject']:[]).map(action=>
         <button disabled={busy} key={action} onClick={()=>void save('publications/'+r.id+'/'+action,'POST',{},done)}>{action==='approve'?'批准发布':action==='reject'?'拒绝':'撤销'}</button>)}
     </article>)}
   </section>

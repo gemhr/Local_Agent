@@ -106,12 +106,12 @@ class WorkspaceTasks:
                 if payload.sandbox and (evaluation is not None or not self.sandbox_manager or not self.sandbox_manager.formal):
                     raise WorkspaceError("SANDBOX_UNAVAILABLE", 409, "当前任务不可启用 Sandbox")
                 try:
-                    request, configuration = await self._resolve_agent(session, principal, space_id, payload)
+                    request, configuration = await self._resolve_agent(session, principal, space_id, payload, evaluation)
                 except AgentApplicationError as exc:
                     raise WorkspaceError(exc.error_code, 422, exc.safe_message) from None
                 if evaluation is not None:
                     expected = evaluation["definition_digest"]
-                    actual = canonical_payload_digest(configuration.get("agent_config") or {
+                    actual = canonical_payload_digest(configuration.get("asset", {}).get("release") or configuration.get("agent_config") or {
                         "agent_id": configuration["agent_id"], "agent_version": configuration["agent_version"],
                     })
                     if expected != actual:
@@ -149,7 +149,9 @@ class WorkspaceTasks:
             options = {}
             if configuration.get("sandbox"):
                 options["sandbox_task"] = True
-            if evaluation is not None or payload.asset_version or payload.regression:
+            if "asset" in configuration:
+                options["asset_task"] = True
+            if evaluation is not None or "asset" in configuration or payload.regression:
                 options["ordinary_chat"] = True
             if evaluation is not None:
                 options["evaluation_read_only"] = True
@@ -185,7 +187,7 @@ class WorkspaceTasks:
             if stream is not None:
                 await stream.aclose()
 
-    async def _resolve_agent(self, session, principal, space_id, payload):
+    async def _resolve_agent(self, session, principal, space_id, payload, evaluation=None):
         config = None
         if payload.config_id is not None:
             config = await WorkspaceConfiguration.agent_in_space(session, principal, space_id, payload.config_id)
@@ -217,15 +219,41 @@ class WorkspaceTasks:
                 ms.deny("CI_INTENT_UNAVAILABLE")
             await ms.authority(session, mission)
             snapshot["regression"] = str(mission.mission_id)
-        if payload.asset_version:
+        if payload.asset_version or payload.logical_asset:
             from core.workspace import assets
             space = (await WorkspaceService.require_access_in_session(session, principal, space_id)).space
-            version = await assets.resolve(session, space, payload.asset_version, "AGENT")
-            await assets.validate(session, space, principal, version, self, self.workspace_mcp)
-            data = version.snapshot
+            from core.workspace.asset_routes import admission, chosen
+            if evaluation and evaluation.get("asset"):
+                from core.workspace.release_evaluation import active_source, composition
+                claim = evaluation["asset"]
+                grant, source = await active_source(session, space, payload.asset_version)
+                version, data, _ = await composition(session, space, source, UUID(claim["host"]))
+                assets.require(str(grant.project) == evaluation["project"] and str(source.id) == claim["source"]
+                               and source.digest == claim["content"] and version.digest == claim["host_digest"]
+                               and assets.digest([data["skills"], data["tools"]]) == claim["dependencies"])
+                routing = dict(release=claim, role="EVALUATION")
+            else:
+                assets.require(not evaluation)
+                key = payload.asset_version or await chosen(session, space, principal.user_id, payload.logical_asset)
+                version = await assets.resolve(session, space, key, "AGENT")
+                routing = await admission(session, space, principal.user_id, version)
+                await assets.validate(session, space, principal, version, self, self.workspace_mcp)
+                data = version.snapshot
+                if payload.skill_trial:
+                    from core.workspace.release_evaluation import Candidate, composition
+                    trial = await assets.resolve(session, space, payload.skill_trial, "SKILL")
+                    hit = await admission(session, space, principal.user_id, trial)
+                    assets.require(hit["role"] == "CANARY")
+                    grant = await session.get(Candidate, (space.id, trial.source_id))
+                    assets.require(grant and grant.evaluation.get("status") == "PASS")
+                    claim = grant.evaluation["spec"]["identity"]
+                    _, data, _ = await composition(session, space, trial, version.id)
+                    assets.require(str(version.id) == claim["host"] and version.digest == claim["host_digest"]
+                                   and trial.digest == claim["content"])
+                    routing.update(trial=str(trial.id), skill_route=hit)
             agent = self.application.workspace_text_agent(data["base_agent_id"], data["base_agent_version"])
             text = f"配置任务指令\n{data['instructions']}\n\n本次任务说明\n{payload.input}"
-            snapshot["asset"] = dict(id=str(version.id), number=version.number, digest=version.digest,
+            snapshot["asset"] = dict(**routing, id=str(version.id), number=version.number, digest=version.digest,
                                      skills=data["skills"], tools=data["tools"])
         elif config is not None:
             agent = self.application.workspace_text_agent(config.base_agent_id, config.base_agent_version)

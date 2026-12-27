@@ -85,3 +85,22 @@ Skill 保存为 UTF-8 文本与最多 31 个 `references/**/*.md` 虚拟资源�
 团队审核 Native Agent 和 Skill 后发布 signal_ci 单步固定图，只授予来源读取和 Skill 工具。成员从已发布图提交 Job、Cluster 和 Revision。每空间每簇固定一个调查，修订变化要求人工复核。按 Next 读完同一快照才接纳失败证据。每步最多五次工具调用，超出上限的调查会暂停。来源数据和模型诊断均无写权限。
 
 在个人空间创建 SIGNAL_RELEASE_WAIT，引用自己已完成的团队调查、原失败资源和 Case、预期新摘要及限时授权。开启 LOCAL_AGENT_MISSION_SCHEDULER_ENABLED。所有者可向 Mission 的 release-hint 提交 event_id 和 build；该提示只触发重新查询。定时检查同样消耗预算。确认发布后需由成员申请 Native 回归并单独批准。审批后原提交失联时只查原 Operation，禁止换键重发。仅当独立结果吻合目标、输入、有效 Attempt 且安全结算后显示 VERIFIED。取消本地等待不代表远端已停止，物理资源以 TaskMesh 为准。
+
+## 受治理的团队资产
+
+先在 AgentEvalOps 空闲写窗口升级至 c18a00100001，再将 AgentCore 升至 0066_workspace_releases。
+API 使用 eval-api -print-role-grants 的受限角色，确认 evaluation_runs 仅就状态原因追加 UPDATE(status_reason)，撤掉遗留的 evaluation_attempts.UPDATE(task_ref)。
+在线 Worker 沿用独立执行角色，在已有离线权限上读取 evaluation_observations 和 evaluation_online_* 规则、绑定、额度、任务及结果表。
+授予 evaluation_online_admissions、evaluation_online_works、evaluation_online_results 的 INSERT 和 evaluation_online_works、evaluation_online_project_limits、evaluation_online_rule_usage、evaluation_online_backfills 的 UPDATE。以 -online-concurrency 1 起步，启用前设置项目与规则预算。不要给 Worker 资产审批或业务写权限。
+
+在原有空间评测绑定中配置 releases.AGENT 和 releases.SKILL，每项包含 profile、dataset、policy，后两项使用 entity_id 和 version。SKILL 还需指定已发布的代表 Agent UUID 作为 host。使用 WORKSPACE_AGENTCORE 目标和必需的 task_success.v1，日常回流要求首个指标为任务成功枚举。启用 durable loop 和适用的模型准入策略，变更部署时递增 workspace_evaluation_runtime_revision。候选仅支持无外部工具的 core_router 和文本 Skill。
+quality_key_env 指向 LOCAL_AGENT_QUALITY_KEY_ 前缀的环境变量，使用对应项目的 WRITE 机器密钥。quality_examples 按明确授权问题配置 answers 短答案白名单及 criteria，未授权不投递正文。配置低比例抽样的 workspace-run.v1 TRACE 规则。日常确认账户同时需要团队管理、项目 REVIEW 和 PUBLISH_DATASET 权限，盲审与仲裁沿用原分权要求。
+
+升级前的 PUBLISHED 团队 Agent、Skill 不自动接收新流量。管理员在资产页按 UUID 核对审批、依赖和可用性，显式认领历史稳定版本。新任务、显式选版、图发布和新图运行受路由约束。旧检查点保留原绑定，危险版本用紧急撤销。后续评测需要作者向目标团队授权对应源版本。
+回退时暂停新增发布及流量，停用在线 Worker 和质量投递配置，保留数据库、历史回执与检查点。旧应用缺少路由守卫，不应直接恢复团队资产写入或新任务入口。恢复支持治理的应用后再开放。
+
+### 线上质量投递与补评
+
+绑定文件在进程启动时加载。撤权、变更标准或改绑时先停止各旧副本的补扫，再以统一新配置重启所有副本。已在途或已接收的数据无法靠修改配置撤回。每次领取及发送前按当前 Run、团队、项目、正文许可和机器密钥环境变量复核。密钥暂缺或远端暂不可用时退避，结果未知只按原身份原内容重试。绑定或许可失效、身份被拒或内容改变时隔离并保留原记录，不自动迁移、改写或重发。
+
+负反馈可从原运行重取获准的证据，不重跑业务。相同评测器版本、指标和有效判分输入跨规则复用工作。同一执行和口径已有完整证据工作时，迟到缺证观察只留准入记录。按评测端接收次序在已建工且正文完整的观察中选择最新组，组内失败优先，必要结果全部通过才算通过，待评、异常或只有缺证均为 UNKNOWN，历史仍可查。失败回流复核当前有效结果与正文授权。两端同步部署，评测端返回证据完整性、组序、必要性和明确无观察的运行 ID。质量查询每批最多 20 个运行，临时失败仅该批未知，明确身份或项目失效则停止并撤下已取结果。仅 RANDOM、TARGETED 算确认抽样。运行数、超时、审批拒绝和权限拒绝按 Run 去重，工具失败按调用计数。技术失败统计排除审批及权限拒绝。角色和版本在分页前筛选，实际 Skill 加载和远端抽样来源按页复核，空页仍可沿游标继续。

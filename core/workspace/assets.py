@@ -67,10 +67,14 @@ def view(row):
                 source_id=row.source_id, digest=row.digest, snapshot=row.snapshot)
 
 
-async def dependencies(s, space, principal, skills, tools, mcp):
+async def dependencies(s, space, principal, skills, tools, mcp, *, selecting=True):
     refs = {}
     for key in skills:
         row = await resolve(s, space, key, "SKILL")
+        if selecting and space.kind == "TEAM":
+            from core.workspace.asset_routes import Route
+            route = await s.get(Route, (space.id, row.asset_id))
+            require(route and route.routing.get("stable") == str(row.id))
         name = row.snapshot["name"]
         require(name not in refs)
         refs[name] = dict(id=str(key), digest=row.digest, description=row.snapshot["description"],
@@ -87,7 +91,7 @@ async def validate(s, space, principal, version, config, mcp):
     data = version.snapshot
     config.application.workspace_text_agent(data["base_agent_id"], data["base_agent_version"])
     current = await dependencies(s, space, principal, [UUID(v["id"]) for v in data["skills"].values()],
-                                 [(v["server"], v["name"]) for v in data["tools"].values()], mcp)
+                                 [(v["server"], v["name"]) for v in data["tools"].values()], mcp, selecting=False)
     require(all(data[k] == v for k, v in current.items()))
 
 
@@ -117,7 +121,9 @@ def event(principal, state):
     return dict(actor=str(principal.user_id), state=state, at=datetime.now(UTC).isoformat())
 
 
-async def submit(config, mcp, principal, team, body):
+async def submit(config, mcp, principal, team, body, *, state):
+    from core.workspace.release_evaluation import verified, check_receipt
+    proof = await verified(state, principal, team, body.candidate)
     async with config.database.transaction() as s:
         space = (await WorkspaceService.require_write_access_in_session(s, principal, team)).space
         require(space.kind == "TEAM")
@@ -128,28 +134,42 @@ async def submit(config, mcp, principal, team, body):
         if previous:
             require(previous.space_id == team and previous.candidate == source.id)
             return previous.id
+        await check_receipt(s, state, team, source.id, proof)
+        require(not await s.scalar(select(Review.id).filter_by(space_id=team, candidate=source.id)
+                                   .where(Review.state.in_(["PENDING_REVIEW", "PUBLISHED", "REVOKED"]))))
         if source.kind == "AGENT":
             await validate(s, space, principal, source, config, mcp)
         item = Review(id=uuid4(), tenant_id=principal.tenant_id, space_id=team, kind=source.kind,
             request_id=body.request_id, candidate=source.id, applicant=principal.user_id,
-            state="PENDING_REVIEW", history=[event(principal, "PENDING_REVIEW")])
+            state="PENDING_REVIEW", history=[dict(event(principal, "PENDING_REVIEW"), gate=proof["gate_id"])])
         s.add(item)
         return item.id
 
 
-async def decide(config, mcp, principal, team, key, action: Literal["approve","reject","revoke"]):
+async def decide(config, mcp, principal, team, key, action: Literal["approve","reject"], *, state):
+    from core.workspace.release_evaluation import verified, check_receipt
+    require(action in ("approve", "reject"))
+    if action == "approve":
+        async with config.database.transaction() as s:
+            await WorkspaceService.require_write_access_in_session(s, principal, team, manage=True)
+            pending = await s.get(Review, key)
+            require(pending and pending.space_id == team and pending.applicant != principal.user_id)
+            if pending.state == "PUBLISHED" and pending.reviewer == principal.user_id:
+                return dict(state=pending.state, published=pending.published)
+        proof = await verified(state, principal, team, pending.candidate)
     async with config.database.transaction() as s:
         space = (await WorkspaceService.require_write_access_in_session(s, principal, team, manage=True)).space
         item = await s.get(Review, key, with_for_update=True)
         require(item and item.space_id == team and space.kind == "TEAM")
-        if action == "revoke":
-            require(item.state == "PUBLISHED")
-            item.state = "REVOKED"
-        else:
-            require(item.state == "PENDING_REVIEW" and principal.user_id != item.applicant)
+        if item.state == ("PUBLISHED" if action == "approve" else "REJECTED") and item.reviewer == principal.user_id:
+            return dict(state=item.state, published=item.published)
+        if item.state == "PENDING_REVIEW":
+            require(principal.user_id != item.applicant)
             item.reviewer = principal.user_id
             item.state = "REJECTED"
             if action == "approve":
+                await check_receipt(s, state, team, item.candidate, proof)
+                require(item.history[0].get("gate") == proof["gate_id"])
                 from core.persistence.models import SpaceMemberRow
                 require(space.owner_user_id == item.applicant or await s.scalar(select(SpaceMemberRow.user_id).filter_by(space_id=team, user_id=item.applicant)))
                 source = await s.get(Version, item.candidate)
@@ -159,6 +179,8 @@ async def decide(config, mcp, principal, team, key, action: Literal["approve","r
                 asset = uuid5(team, f"{source.kind}/{source.space_id}/{source.asset_id}")
                 version = await append(s, space, principal.user_id, source.kind, asset, source.snapshot, source.id)
                 item.published, item.state = version.id, "PUBLISHED"
+        else:
+            require(False)
         item.history = [*item.history, event(principal, item.state)]
         return dict(state=item.state, published=item.published)
 
@@ -206,10 +228,32 @@ async def bind_run(db, context, mcp):
             user = await s.get(UserRow, submission.owner_user_id)
             require(space and user and user.disabled_at is None and space.tenant_id == user.tenant_id
                     and (space.owner_user_id == user.id or await s.get(SpaceMemberRow, (space.id, user.id))))
+            if not workflow and pin.get("release"):
+                from core.workspace.release_evaluation import active_source, composition
+                member = await s.get(SpaceMemberRow, (space.id, user.id))
+                require(user.id == space.owner_user_id or member and member.role == "ADMIN")
+                claim = pin["release"]
+                grant, source = await active_source(s, space, UUID(claim["source"]))
+                require(str(grant.project) == claim["project"] and len(grant.history) == claim["generation"]
+                        and source.digest == claim["content"] and submission.configuration.get("evaluation"))
+                host, data, resources = await composition(s, space, source, UUID(claim["host"]))
+                require(str(host.id) == claim["host"] and host.digest == claim["host_digest"]
+                        and digest([data["skills"], data["tools"]]) == claim["dependencies"])
+                if tool:
+                    require(tool in context.asset_tools)
+                context.candidate_execution = True
+                context.release_model = claim["model"]
+                return data, resources
             version = await resolve(s, space, UUID(pin["id"]), "AGENT")
             require(version.digest == pin["digest"])
             data = version.snapshot
             require(data["target"] == str(space.id))
+            if pin.get("trial") and not workflow:
+                from core.workspace.release_evaluation import composition
+                trial = await resolve(s, space, UUID(pin["trial"]), "SKILL")
+                _, data, resources = await composition(s, space, trial, version.id)
+                require(data["skills"] == pin["skills"] and (not tool or tool in context.asset_tools))
+                return data, resources
             if workflow:
                 node = next((n for n in row.checkpoint["graph"]["nodes"] if n["key"] == event.facts["step"]), None)
                 require(node and row.checkpoint["cursor"] == node["key"]

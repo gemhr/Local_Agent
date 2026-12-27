@@ -1068,9 +1068,9 @@ class CoordinatedRuntimeFactory:
             raise RuntimeError("application runtime services are not ready")
         definition = self._agent_registry.resolve(agent_id).definition
         if evaluation_read_only:
-            if not ordinary_chat or execution_policy or adaptive_route or rehydrated_root:
+            if not ordinary_chat or execution_policy not in (None, LOOP_POLICY_V2) or adaptive_route or rehydrated_root:
                 raise ValueError("EVALUATION_READ_ONLY_REQUIRED")
-            execution_policy = "fixed-plan.v1"
+            execution_policy = execution_policy or "fixed-plan.v1"
             persist = False
         selected_policy = (getattr(rehydrated_root, "execution_policy", None)
                            or execution_policy or definition.business_options.get("execution_policy", "fixed-plan.v1"))
@@ -1321,7 +1321,11 @@ class CoordinatedRuntimeFactory:
             run_context.request_counting_admission = bind_context(self._request_counting_exception,
                 quality_receipt, run_context, memory_access_context, rehydrated_root=rehydrated_root)
             run_context.attach_project_memory_access(project_identity, project_grants)
-            if evaluation_read_only:
+            if evaluation_read_only and selected_policy == LOOP_POLICY_V2:
+                if (not getattr(run_context, "candidate_execution", False) or run_context.asset_mcp
+                        or not run_context.asset_tools <= {"load_skill", "read_skill_resource"}):
+                    raise ValueError("EVALUATION_ASSET_DENIED")
+            elif evaluation_read_only:
                 # 复用资产工具白名单及快照一致性检查，拒绝任何动态发现的工具。
                 run_context.asset_mcp = {}
                 run_context.asset_tools = frozenset({"get_system_status"})

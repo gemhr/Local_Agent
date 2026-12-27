@@ -1861,6 +1861,7 @@ async def lifespan(app: FastAPI):
     initialization_stack.release()
     await recovery_coordinator.start()
     stage13_delivery_client = None
+    quality_scan = None
     app.state.evaluation_client = None
     app.state.workspace_evaluation_settings = settings
     app.state.evaluation_config_invalid = False
@@ -1869,6 +1870,9 @@ async def lifespan(app: FastAPI):
             sandbox_manager.start()
         try:
             app.state.evaluation_client = EvaluationClient.from_settings(settings)
+            if app.state.evaluation_client and any(b.quality_key_env for b in app.state.evaluation_client.bindings.values()):
+                from core.workspace.run_quality import background
+                quality_scan = asyncio.create_task(background(app.state), name="workspace-run-quality")
         except (OSError, ValueError):
             app.state.evaluation_config_invalid = True
             logger.warning("Evaluation service configuration rejected")
@@ -1908,6 +1912,9 @@ async def lifespan(app: FastAPI):
                 personal_recovery.cancel()
                 await asyncio.gather(personal_recovery, return_exceptions=True)
     finally:
+        if quality_scan:
+            quality_scan.cancel()
+            await asyncio.gather(quality_scan, return_exceptions=True)
         if app.state.evaluation_client is not None:
             await app.state.evaluation_client.close()
         runtime_services.begin_shutdown()

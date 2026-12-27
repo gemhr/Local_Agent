@@ -291,6 +291,8 @@ class WorkspaceConfiguration:
                 if target.version_id:
                     from core.workspace.assets import resolve, require
                     version = await resolve(session, await session.get(SpaceRow, space_id), target.version_id, "AGENT")
+                    from core.workspace.asset_routes import admission
+                    await admission(session, await session.get(SpaceRow, space_id), principal.user_id, version)
                     require(version.asset_id == target.config_id and version.number == target.revision
                             and version.snapshot["base_agent_version"] == definition.agent_version
                             and version.snapshot["target"] == str(space_id)

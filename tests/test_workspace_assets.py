@@ -5,14 +5,48 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
-from core.workspace import assets as a
+from core.workspace import assets as a, asset_routes, release_evaluation
 from core.workspace.service import WorkspaceService, WorkspaceError
 from tests.test_workspace_missions import prepare
 from tests.test_stage6_wp2_ownership import _create_user, _principal
 
 
+@pytest.fixture
+def approved_gate(monkeypatch):
+    # 仅隔离外部评测服务，保留真实审核、路由、权限及恢复事务。
+    async def proof(state, actor, team, key):
+        return dict(gate_id=str(key))
+
+    async def check(s, state, team, key, receipt):
+        assert receipt["gate_id"] == str(key)
+        receipt["identity"] = {"content": (await s.get(a.Version, key)).digest}
+
+    monkeypatch.setattr(release_evaluation, "verified", proof)
+    monkeypatch.setattr(release_evaluation, "check_receipt", check)
+
+
+async def decide(config, mcp, actor, team, key, action):
+    state = SimpleNamespace(workspace_service=WorkspaceService(config.database),
+                            workspace_configuration=config, workspace_mcp=mcp)
+    if action != "revoke":
+        result = await a.decide(config, mcp, actor, team, key, action, state=state)
+        if action == "reject":
+            return result
+        version = result["published"]
+        action = "promote"
+    async with config.database.session() as session:
+        review = await session.get(a.Review, key)
+        version = await session.get(a.Version, review.published)
+        route = await session.get(asset_routes.Route, (team, version.asset_id))
+    await asset_routes.change(state, actor, team, asset_routes.Change(
+        request_id=uuid4(), version=version.id, generation=route.generation if route else 0,
+        action=action, reason="测试发布"))
+    if action == "promote":
+        return result
+
+
 @pytest.mark.asyncio
-async def test_asset_publish_race_and_freeze(clean_database):
+async def test_asset_publish_race_and_freeze(clean_database, approved_gate):
     db = clean_database
     config = SimpleNamespace(database=db, application=SimpleNamespace(workspace_text_agent=lambda *_: None))
     creator, personal, _, _ = await prepare(db)
@@ -27,13 +61,13 @@ async def test_asset_publish_race_and_freeze(clean_database):
     draft = a.SkillInput(name="check", description="检查", body="v1", references={"references/a.md":"A"})
     v = await a.freeze(config, None, creator, personal, draft)
     body = a.Submit(request_id=uuid4(), candidate=v["id"])
-    key = await a.submit(config, None, creator, team, body)
-    assert await a.submit(config, None, creator, team, body) == key
+    key = await a.submit(config, None, creator, team, body, state=None)
+    assert await a.submit(config, None, creator, team, body, state=None) == key
     await a.freeze(config, None, creator, personal, draft.model_copy(update={
         "asset_id":v["asset_id"], "expected_revision":1, "body":"v2"}))
     with pytest.raises(WorkspaceError):
-        await a.decide(config, None, creator, team, key, "approve")
-    results = await asyncio.gather(*(a.decide(config, None, p, team, key, "approve") for p in admins),
+        await decide(config, None, creator, team, key, "approve")
+    results = await asyncio.gather(*(decide(config, None, p, team, key, "approve") for p in admins),
                                    return_exceptions=True)
     assert sum(isinstance(r, WorkspaceError) for r in results) == 1, results
     async with db.session() as s:
@@ -42,7 +76,7 @@ async def test_asset_publish_race_and_freeze(clean_database):
         space = (await spaces.require_access_in_session(s, creator, team)).space
         with pytest.raises(WorkspaceError):
             await a.resolve(s, space, v["id"], "SKILL")
-    await a.decide(config, None, admins[0], team, key, "revoke")
+    await decide(config, None, admins[0], team, key, "revoke")
     async with db.session() as s:
         with pytest.raises(WorkspaceError):
             await a.resolve(s, space, version.id, "SKILL")
@@ -56,7 +90,7 @@ def test_skill_virtual_paths():
 
 
 @pytest.mark.asyncio
-async def test_versioned_graph_recovery_and_revocation(clean_database):
+async def test_versioned_graph_recovery_and_revocation(clean_database, approved_gate):
     from sqlalchemy.exc import DBAPIError
     from core.agent_platform.task_loop import create_task_in_transaction
     from core.persistence.models import WorkspaceAgentRow
@@ -80,14 +114,14 @@ async def test_versioned_graph_recovery_and_revocation(clean_database):
     async def publish(revision, action):
         v = await a.freeze(config, None, author, personal, a.AgentFreeze(
             config_id=key, expected_revision=revision, target_space=team))
-        request = await a.submit(config, None, author, team, a.Submit(request_id=uuid4(), candidate=v["id"]))
-        decision = await a.decide(config, None, admin, team, request, action)
+        request = await a.submit(config, None, author, team, a.Submit(request_id=uuid4(), candidate=v["id"]), state=None)
+        decision = await decide(config, None, admin, team, request, action)
         return request, decision["published"]
 
     rejected, empty = await publish(1, "reject")
     assert empty is None
     with pytest.raises(WorkspaceError):
-        await a.decide(config, None, admin, team, rejected, "approve")
+        await decide(config, None, admin, team, rejected, "approve")
     request, first = await publish(1, "approve")
     async with db.session() as s:
         original = await s.get(a.Version, first)
@@ -118,7 +152,7 @@ async def test_versioned_graph_recovery_and_revocation(clean_database):
     async with db.session() as s:
         assert not await current_catalog(s, row)
     await spaces.put_member(author, team, admin.user_id, "ADMIN")
-    await a.decide(config, None, admin, team, request, "revoke")
+    await decide(config, None, admin, team, request, "revoke")
     async with db.session() as s:
         assert not await current_catalog(s, row)
 
@@ -183,7 +217,7 @@ async def test_skill_content_cannot_grant_access(clean_database):
 
 
 @pytest.mark.asyncio
-async def test_professional_step_checkpoint_and_mixed_permissions(clean_database, monkeypatch):
+async def test_professional_step_checkpoint_and_mixed_permissions(clean_database, monkeypatch, approved_gate):
     import json
     from dataclasses import replace
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -260,8 +294,8 @@ async def test_professional_step_checkpoint_and_mixed_permissions(clean_database
 
             async def publish(body):
                 v = await a.freeze(config, mcp, author, personal, body)
-                req = await a.submit(config, mcp, author, team, a.Submit(request_id=uuid4(), candidate=v["id"]))
-                return req, (await a.decide(config, mcp, admin, team, req, "approve"))["published"]
+                req = await a.submit(config, mcp, author, team, a.Submit(request_id=uuid4(), candidate=v["id"]), state=None)
+                return req, (await decide(config, mcp, admin, team, req, "approve"))["published"]
 
             skill_request, skill = await publish(a.SkillInput(name="ci", description="CI", body="original"))
             candidate = a.AgentFreeze(config_id=key, expected_revision=1, target_space=team,
@@ -336,7 +370,7 @@ async def test_professional_step_checkpoint_and_mixed_permissions(clean_database
             with pytest.raises(WorkspaceError):
                 await run.asset_guard("read")
             await spaces.put_member(author, team, admin.user_id, "ADMIN")
-            await a.decide(config, mcp, admin, team, skill_request, "revoke")
+            await decide(config, mcp, admin, team, skill_request, "revoke")
             with pytest.raises(WorkspaceError):
                 await a.bind_run(db, run, mcp)
             await mcp.update(author, team, "ci")
@@ -351,3 +385,12 @@ async def test_professional_step_checkpoint_and_mixed_permissions(clean_database
                 await discovery.client.close()
             server.shutdown()
             worker.join()
+
+
+def test_release_model_and_digest():
+    from core.llm_engine import RemoteLLMEngine, RemoteLLMError
+    assert a.digest({"x": "团队", "a": 1}) == "66638bd364902d8d773a3c4efe53c2f68e06662dd6103815aad8523b54f5262a"
+    for chunk in ('{}', '{"model":"other"}'):
+        with pytest.raises(RemoteLLMError):
+            RemoteLLMEngine._normalize_sse_data(chunk, "expected")
+    RemoteLLMEngine._normalize_sse_data('{"model":"expected"}', "expected")
