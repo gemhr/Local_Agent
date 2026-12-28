@@ -97,6 +97,7 @@ class KnowledgeRetrievalFailedError(RuntimeError):
 class AgentRouter:
     """协调提示词、工具调用、记忆、知识检索与多智能体协作。"""
 
+    planner_max_tokens = 1024
     ORCHESTRATION_EVENT_PREFIX = "[[ORCH]]"
     DIRECT_MEMORY_SCOPE = "direct"
     ORCHESTRATION_MEMORY_SCOPE = "orchestration"
@@ -117,6 +118,7 @@ class AgentRouter:
         rag_doc_max_chars: int = 700,
         rag_context_max_chars: int = 1500,
         max_tokens: int = 640,
+        planner_max_tokens: int = planner_max_tokens,
         model_context_window: int = 4096,
         orchestration_enabled: bool = True,
         orchestration_max_agents: int = 3,
@@ -156,6 +158,7 @@ class AgentRouter:
         self.rag_doc_max_chars = rag_doc_max_chars
         self.rag_context_max_chars = rag_context_max_chars
         self.max_tokens = max_tokens
+        self.planner_max_tokens = planner_max_tokens
         self.model_context_window = model_context_window
         self.context_builder = ContextBuilder(DeterministicTokenEstimator())
         # 完整 AgentRouter 启用 bounded structured repair；只有历史 object.__new__
@@ -3292,7 +3295,7 @@ class AgentRouter:
             context_requirements=None,
             run_context=run_context,
             capability_requirements=capabilities,
-            max_tokens=min(self.max_tokens, 1024),
+            max_tokens=min(self.max_tokens, self.planner_max_tokens),
             event_emitter=event_emitter,
             generation_options={"enable_thinking": False, "temperature": 0.2},
             fault_controller=fault_controller,
@@ -3331,7 +3334,7 @@ class AgentRouter:
                 context_requirements=None,
                 run_context=run_context,
                 capability_requirements=capabilities,
-                max_tokens=min(self.max_tokens, 1024),
+                max_tokens=min(self.max_tokens, self.planner_max_tokens),
                 event_emitter=event_emitter,
                 generation_options={"enable_thinking": False, "temperature": 0.2},
                 fault_controller=fault_controller,

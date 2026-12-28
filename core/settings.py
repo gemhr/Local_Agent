@@ -925,6 +925,7 @@ class Settings:
     max_active_runs: int
     blocking_max_pending_tasks: int
     event_channel_capacity: int
+    planner_max_tokens: int = field(default=1024, kw_only=True)
     planning_timeout_seconds: float
     step_result_per_result_chars: int
     step_result_run_total_chars: int
@@ -1695,6 +1696,7 @@ class Settings:
             max_active_runs=max_active_runs,
             blocking_max_pending_tasks=blocking_max_pending_tasks,
             event_channel_capacity=event_channel_capacity,
+            planner_max_tokens=_env_strict_int("LOCAL_AGENT_PLANNER_MAX_TOKENS", 1024, minimum=1),
             planning_timeout_seconds=planning_timeout_seconds,
             step_result_per_result_chars=step_result_per_result_chars,
             step_result_run_total_chars=step_result_run_total_chars,
