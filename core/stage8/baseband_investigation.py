@@ -2,7 +2,9 @@
 
 import asyncio
 import json
+import os
 import uuid
+from hashlib import sha256
 
 from core.persistence.models import RunControlRow, RuntimeEventJournalRow
 from core.runtime.event_journal_store import journal_record_from_row
@@ -73,7 +75,9 @@ async def execute(state, actor, space, item, agents, mid):
     async def run(role, row):
         async with slots:
             db = state.workspace_service.database
-            purposes = (role, role + ":planner-retry", role + ":planner-retry2")
+            suffix = os.environ.get("BASEBAND_PILOT_PURPOSE_SUFFIX", "") if os.environ.get("BASEBAND_PILOT_EXPERIMENT") else ""
+            root = role + suffix
+            purposes = (root, root + ":planner-retry", root + ":planner-retry2")
             for purpose in purposes:
                 rid = refs.get(purpose)
                 if not rid:
@@ -89,7 +93,8 @@ async def execute(state, actor, space, item, agents, mid):
                             if purpose != role
                             else ""
                         )
-                        + specialist_input(item),
+                        + specialist_input(item)
+                        + ("\n本任务为证据不足分诊，最终回答只允许JSON对象mechanism和summary，不得返回schema_version、decision、agent_id或reason_code等规划字段。" if os.environ.get("BASEBAND_PILOT_EXPERIMENT") and set(agents) == {"triage"} and item.get("kind") == "INSUFFICIENT_EVIDENCE" else ""),
                     )
                     receipt = await state.workspace_tasks.launch_agent(
                         actor, space, payload
@@ -129,7 +134,7 @@ async def execute(state, actor, space, item, agents, mid):
                                         and journal_record_from_row(
                                             terminal
                                         ).safe_payload.get("safe_error_code")
-                                        == "PLANNER_SCHEMA_INVALID"
+                                        in ({"PLANNER_SCHEMA_INVALID", "PLANNING_MODEL_FAILED"} if os.environ.get("BASEBAND_PILOT_EXPERIMENT") else {"PLANNER_SCHEMA_INVALID"})
                                     ):
                                         break
                                 raise RuntimeError(f"{role} 未产生可核实的终态输出")
@@ -205,5 +210,77 @@ async def investigate(state, actor, space, http, python, server, directory):
             if page["next"] == after:
                 break
             after = page["next"]
+    finally:
+        await client.close()
+
+
+async def investigate_selected(state, actor, space, http, python, server, directory, experiment, unit_ids):
+    if len(unit_ids) < 1 or len(unit_ids) > 2 or len(set(unit_ids)) != len(unit_ids):
+        raise ValueError("每次内测消费必须显式选择 1 到 2 个不同调查单元")
+    if any(len(value) != 32 or any(c not in "0123456789abcdef" for c in value) for value in unit_ids):
+        raise ValueError("调查单元编号无效")
+    async with state.workspace_service.database.session() as session:
+        access = await WorkspaceService.require_access_in_session(session, actor, space)
+        if access.role != "OWNER":
+            raise PermissionError("仅工作区所有者可调度")
+    agents = await install(state, actor, space)
+    cfg = McpServerConfig(
+        server_id="basebandlab",
+        command=str(python),
+        arguments=("-I", str(server)),
+        environment=(("LAB_SESSION", http.cookies["lab"]),),
+    )
+    client = StdioMcpClient(server_config=cfg, connect_timeout_seconds=8, request_timeout_seconds=8)
+    try:
+        await client.initialize()
+        if {x.remote_name for x in await client.list_tools()} != {"get_event", "get_build", "get_defect"}:
+            raise ValueError("工具授权清单不匹配")
+        for position, unit_id in enumerate(unit_ids):
+            item = http.get(f"pilot/{experiment}/units/{unit_id}").raise_for_status().json()
+            mid = uuid.uuid5(space, f"{experiment}:{unit_id}").hex
+            path = directory / (mid + ".json")
+            if path.exists():
+                prior = json.loads(path.read_bytes())
+                if prior["space"] != str(space) or prior["input_digest"] != sha256(json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest():
+                    raise ValueError("同一调查单元的内容或工作区已变化")
+                continue
+            answer = await client.call_tool("get_build", {"id": item["build"]}, 6) if item.get("build") else None
+            if answer is not None and (answer.is_error or json.loads(answer.text_parts[0])["id"] != item["build"]):
+                raise ValueError("缺少构建依据")
+            unit_digest = sha256(json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+            entries = item.get("entries") or []
+            item["case_id"] = str(entries[0]["case_id"]) if entries else "UNSETTLED"
+            item["case_scope_count"] = len({str(e["case_id"]) for e in entries})
+            item["outcome"] = "FAIL" if item["kind"] == "FAILURE_GROUP" else "UNKNOWN"
+            item["job"] = entries[0]["job"] if entries else None
+            record = {
+                "event": item,
+                "trace_id": unit_id,
+                "space": str(space),
+                "input_digest": unit_digest,
+                "prefetch": {"tool": "get_build", "build": item.get("build")},
+            }
+            full = position == 0 and item["kind"] == "FAILURE_GROUP"
+            if full:
+                record["mission"] = await execute(state, actor, space, item, agents, mid)
+                record["report"] = assess(record)
+            else:
+                triage = await execute(state, actor, space, item, {"triage": agents["triage"]}, mid)
+                record["mission"] = triage
+                try:
+                    record["report"] = assess(record, allow_triage_only=True)
+                except ValueError:
+                    record["format_failure"] = {"reason": "TRIAGE_OUTPUT_SCHEMA_INVALID", "mission": triage}
+                    suffix = os.environ.get("BASEBAND_PILOT_PURPOSE_SUFFIX", "")
+                    os.environ["BASEBAND_PILOT_PURPOSE_SUFFIX"] = suffix + "-format1"
+                    try:
+                        triage = await execute(state, actor, space, item, {"triage": agents["triage"]}, mid)
+                    finally:
+                        os.environ["BASEBAND_PILOT_PURPOSE_SUFFIX"] = suffix
+                    record["mission"] = triage
+                    record["report"] = assess(record, allow_triage_only=True)
+            temp = path.with_suffix(".tmp")
+            temp.write_text(json.dumps(record, ensure_ascii=False), encoding="utf8")
+            temp.replace(path)
     finally:
         await client.close()

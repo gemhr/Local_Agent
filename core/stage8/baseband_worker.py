@@ -1,13 +1,14 @@
 """本机授权工作区的只读事件消费者。单次扫描可由调度器重复执行。"""
 
 import asyncio
+import json
 import os
 from pathlib import Path
 from uuid import UUID
 
 import httpx
 
-from .baseband_investigation import investigate
+from .baseband_investigation import investigate, investigate_selected
 
 
 async def consume(state, space, token, session, python, server, directory):
@@ -20,7 +21,15 @@ async def consume(state, space, token, session, python, server, directory):
         trust_env=False,
         follow_redirects=False,
     ) as client:
-        await investigate(state, actor, space, client, python, server, directory)
+        experiment = os.environ.get("BASEBAND_PILOT_EXPERIMENT")
+        if experiment:
+            unit_ids = [value for value in os.environ.get("BASEBAND_PILOT_UNITS", "").split(",") if value]
+            if not unit_ids or len(unit_ids) > 2:
+                raise ValueError("内测模式必须显式配置 1 到 2 个调查单元")
+            if not os.environ.get("BASEBAND_DRY_RUN"):
+                await investigate_selected(state, actor, space, client, python, server, directory, experiment, unit_ids)
+        else:
+            await investigate(state, actor, space, client, python, server, directory)
 
 
 async def main():
@@ -36,6 +45,9 @@ async def main():
         raise ValueError("轮询间隔至少 5 秒")
     async with server.app.router.lifespan_context(server.app):
         while True:
+            if os.environ.get("BASEBAND_DRY_RUN"):
+                print(json.dumps({"experiment": os.environ.get("BASEBAND_PILOT_EXPERIMENT"), "selected_units": os.environ.get("BASEBAND_PILOT_UNITS", "").split(","), "model_request_limit": 72, "in_flight_limit": 2, "dry_run": True}))
+                return
             await consume(
                 server.app.state,
                 space,
