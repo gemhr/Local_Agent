@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import inspect
 import threading
+from contextlib import AsyncExitStack
+from weakref import WeakValueDictionary
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -90,7 +92,7 @@ class EventConsumptionCheckpointStore(Protocol):
 
 class _ProcessingLocks:
     def __init__(self) -> None:
-        self._processing_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._processing_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
         self._processing_locks_guard = threading.Lock()
 
     def processing_lock(self, consumer_id: str, run_id: str) -> asyncio.Lock:
@@ -293,6 +295,30 @@ class PostgresEventConsumptionCheckpointStore(_ProcessingLocks):
                 "PostgreSQL Checkpoint Store 写入失败",
             ) from exc
 
+    async def read_progress(self, consumer_id, records):
+        self._ensure_open()
+        async with self._database.session() as session:
+            return await checkpoint_repository.checkpoint_progress(
+                session, consumer_id, records
+            )
+
+    async def save_progress(self, checkpoints):
+        self._ensure_open()
+        if not checkpoints:
+            return 0
+        async with self._database.transaction() as session:
+            inserted = await checkpoint_repository.insert_checkpoints(session, checkpoints)
+            failures = 0
+            for point in checkpoints:
+                if point.event_id not in inserted:
+                    # 并发提交的同一事实允许重放。冲突只影响本项，不回滚其它 Run。
+                    prior = await checkpoint_repository.select_checkpoint(
+                        session, point.consumer_id, point.event_id
+                    )
+                    if prior is None or (prior.run_id, prior.sequence) != (point.run_id, point.sequence):
+                        failures += 1
+            return failures
+
     async def close(self) -> None:
         # Engine/Pool 的 Owner 是 application lifecycle，不是本 Store。
         self._closed = True
@@ -358,38 +384,66 @@ class IdempotentEventConsumer:
             existing = await resolve(
                 self.checkpoint_store.get(self.consumer_id, record.event_id)
             )
-            if existing is not None:
-                if (
-                    existing.run_id != record.run_id
-                    or existing.sequence != record.sequence
-                ):
-                    raise EventConsumerError(
-                        ConsumerErrorCode.CHECKPOINT_CONFLICT,
-                        "Duplicate Event 与既有 checkpoint 不一致",
-                    )
+            last = None if existing else await resolve(
+                self.checkpoint_store.last_sequence(self.consumer_id, record.run_id)
+            )
+            point = await self._project(record, existing, last)
+            if point is None:
                 return EventConsumptionStatus.DUPLICATE
-            last_sequence = await resolve(
-                self.checkpoint_store.last_sequence(
-                    self.consumer_id, record.run_id
-                )
-            )
-            if last_sequence is not None and record.sequence <= last_sequence:
-                raise EventConsumerError(
-                    ConsumerErrorCode.OUT_OF_ORDER,
-                    "未知 Event 的 sequence 低于或等于消费进度",
-                )
-            result = self.handler(record)
-            if inspect.isawaitable(result):
-                await result
-            await resolve(
-                self.checkpoint_store.save(
-                    EventConsumptionCheckpoint(
-                        consumer_id=self.consumer_id,
-                        event_id=record.event_id,
-                        run_id=record.run_id,
-                        sequence=record.sequence,
-                        processed_at=datetime.now(UTC),
-                    )
-                )
-            )
+            await resolve(self.checkpoint_store.save(point))
             return EventConsumptionStatus.PROCESSED
+
+    async def _project(self, record, existing, last):
+        if existing is not None:
+            if existing.run_id != record.run_id or existing.sequence != record.sequence:
+                raise EventConsumerError(
+                    ConsumerErrorCode.CHECKPOINT_CONFLICT,
+                    "Duplicate Event 与既有 checkpoint 不一致",
+                )
+            return None
+        if last is not None and record.sequence <= last:
+            raise EventConsumerError(
+                ConsumerErrorCode.OUT_OF_ORDER,
+                "未知 Event 的 sequence 低于或等于消费进度",
+            )
+        result = self.handler(record)
+        if inspect.isawaitable(result):
+            await result
+        return EventConsumptionCheckpoint(
+            self.consumer_id, record.event_id, record.run_id, record.sequence, datetime.now(UTC)
+        )
+
+    async def consume_projections(self, records: list[JournalRecord]) -> tuple[int, int]:
+        """单个观测投影按原序处理已就绪记录。失败只计数，不把失败项记为已消费。"""
+        store = self.checkpoint_store
+        duplicates = failures = 0
+        if not isinstance(store, PostgresEventConsumptionCheckpointStore):
+            for record in records:
+                try:
+                    duplicates += await self.consume(record) is EventConsumptionStatus.DUPLICATE
+                except Exception:
+                    failures += 1
+            return duplicates, failures
+
+        async with AsyncExitStack() as locks:
+            for run_id in sorted({r.run_id for r in records}):
+                await locks.enter_async_context(store.processing_lock(self.consumer_id, run_id))
+            existing, progress = await store.read_progress(self.consumer_id, records)
+            pending = []
+            for record in records:
+                try:
+                    record.verify()
+                    point = await self._project(
+                        record, existing.get(record.event_id), progress.get(record.run_id)
+                    )
+                except Exception:
+                    failures += 1
+                    continue
+                if point is None:
+                    duplicates += 1
+                    continue
+                pending.append(point)
+                existing[point.event_id] = point
+                progress[point.run_id] = point.sequence
+            failures += await store.save_progress(pending)
+        return duplicates, failures

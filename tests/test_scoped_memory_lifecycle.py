@@ -552,3 +552,23 @@ async def test_revocation_after_final_decision_blocks_publication_and_evidence_i
     assert evidence["coverage"]=="COMPLETE",evidence["gaps"]
     assert len(evidence["model_invocations"])==1 and evidence["model_invocations"][0]["purpose"]=="DECISION"
     assert evidence["status"]=="INVALID" and evidence["reason"]=="MEMORY_CONTEXT_REVOKED"
+
+
+@pytest.mark.asyncio
+async def test_shared_scope_admissions_exclude_revocation(clean_database):
+    from sqlalchemy.exc import DBAPIError
+
+    repo = MemoryLifecycleRepository(clean_database)
+    access = await actor(clean_database)
+    ids = [r["scope_id"] for r in await repo.private_scopes(access)]
+    async with clean_database.transaction() as first, clean_database.transaction() as second:
+        await repo._locks(first, ids, read_only=True)
+        await second.scalars(select(MemoryScopeRow).where(
+            MemoryScopeRow.scope_id.in_(ids)).with_for_update(read=True, nowait=True))
+        with pytest.raises(DBAPIError) as denied:
+            async with second.begin_nested():
+                await second.scalars(select(MemoryScopeRow).where(
+                    MemoryScopeRow.scope_id.in_(ids)).with_for_update(nowait=True))
+        assert denied.value.orig.sqlstate == "55P03"
+    async with clean_database.transaction() as writer:
+        assert len(await repo._locks(writer, ids)) == len(ids)

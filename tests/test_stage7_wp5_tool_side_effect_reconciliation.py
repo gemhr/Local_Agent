@@ -20,6 +20,7 @@ from core.runtime.approval import (
 from core.runtime.context import RunContext
 from core.runtime.durable_approval import DurableApprovalService
 from core.runtime.run_control import DurableRunControlService, OwnershipLost
+from core.persistence.repositories.memory_lifecycle import MemoryLifecycleRepository
 from core.runtime.tool_adapters import ComplexWorkflowToolAdapter, ToolAdapterInvocationError
 from core.runtime.tool_contract import (
     RetryDisposition,
@@ -103,6 +104,7 @@ class _CountingAdapter(ComplexWorkflowToolAdapter):
 async def test_durable_invocation_state_machine_and_stable_identity(clean_database):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-owner-a")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     service = DurableToolInvocationService(clean_database)
     invocation = _invocation()
 
@@ -128,6 +130,7 @@ async def test_durable_invocation_state_machine_and_stable_identity(clean_databa
 async def test_real_approval_claim_flows_into_durable_tool_invocation(clean_database):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-cross-wp-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     invocation = _invocation()
     risk_facts = ("RESOURCE_WRITE",)
     binding = compute_invocation_binding_digest(
@@ -259,6 +262,7 @@ async def test_stale_fenced_executor_cannot_mutate_invocation(clean_database):
 async def test_reconciliation_is_provider_specific_and_cas_safe(clean_database, result, expected):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     service = DurableToolInvocationService(clean_database)
     invocation = _invocation()
     await service.prepare(lease=lease, step_id="answer", invocation=invocation, tool_name=invocation.tool_name)
@@ -279,6 +283,7 @@ async def test_reconciliation_is_provider_specific_and_cas_safe(clean_database, 
 async def test_concurrent_reconciliation_has_one_effective_transition(clean_database):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     service = DurableToolInvocationService(clean_database)
     invocation = _invocation()
     await service.prepare(lease=lease, step_id="answer", invocation=invocation, tool_name=invocation.tool_name)
@@ -297,6 +302,7 @@ async def test_concurrent_reconciliation_has_one_effective_transition(clean_data
 async def test_concurrent_same_invocation_crosses_provider_boundary_once(clean_database):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     context = RunContext.create(entry_agent_id="core_router", run_id=lease.run_id)
     context.attach_durable_lease(lease)
     context.attach_budget_ledger(BudgetLedger(RunBudget(max_tool_calls=2)))
@@ -334,6 +340,7 @@ async def test_takeover_reconciles_unknown_and_stale_owner_cannot_query(clean_da
     first = DurableRunControlService(clean_database, lease_seconds=1)
     second = DurableRunControlService(clean_database, lease_seconds=1)
     old = await first.claim(run_id, "wp5-owner-a")
+    await MemoryLifecycleRepository(clean_database).bind_run(old, None, [], [])
     service = DurableToolInvocationService(clean_database)
     invocation = _invocation()
     await service.prepare(lease=old, step_id="answer", invocation=invocation, tool_name=invocation.tool_name)
@@ -371,6 +378,7 @@ async def test_takeover_reconciles_unknown_and_stale_owner_cannot_query(clean_da
 async def test_commit_then_response_loss_reconciles_without_second_execution(clean_database):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     context = RunContext.create(entry_agent_id="core_router", run_id=lease.run_id)
     context.attach_durable_lease(lease)
     context.attach_budget_ledger(BudgetLedger(RunBudget(max_tool_calls=2)))
@@ -395,6 +403,7 @@ async def test_commit_then_response_loss_reconciles_without_second_execution(cle
 async def test_local_commit_persistence_failure_reconciles_without_reexecution(clean_database):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     context = RunContext.create(entry_agent_id="core_router", run_id=lease.run_id)
     context.attach_durable_lease(lease)
     context.attach_budget_ledger(BudgetLedger(RunBudget(max_tool_calls=2)))
@@ -429,6 +438,7 @@ async def test_local_commit_persistence_failure_reconciles_without_reexecution(c
 async def test_missing_provider_reconciler_fails_closed_and_keeps_unknown(clean_database):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     service = DurableToolInvocationService(clean_database)
     invocation = _invocation()
     await service.prepare(lease=lease, step_id="answer", invocation=invocation, tool_name=invocation.tool_name)
@@ -444,6 +454,7 @@ async def test_missing_provider_reconciler_fails_closed_and_keeps_unknown(clean_
 async def test_reconciliation_binding_mismatch_does_not_query_provider(clean_database):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     service = DurableToolInvocationService(clean_database)
     invocation = _invocation()
     await service.prepare(lease=lease, step_id="answer", invocation=invocation, tool_name=invocation.tool_name)
@@ -463,6 +474,7 @@ async def test_reconciliation_binding_mismatch_does_not_query_provider(clean_dat
     assert provider.calls == 0
 
     other_lease = await run.claim(uuid.uuid4().hex, "wp5-other-run-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(other_lease, None, [], [])
     with pytest.raises(ValueError, match="immutable binding conflict"):
         await service.reconcile(lease=other_lease, invocation=invocation, provider=provider)
     assert provider.calls == 0
@@ -574,6 +586,7 @@ async def test_durable_lease_without_invocation_service_never_calls_provider(cle
 async def test_durable_provider_failure_is_unknown_and_not_retried(clean_database, provider_error):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     context = RunContext.create(entry_agent_id="core_router", run_id=lease.run_id)
     context.attach_durable_lease(lease)
     context.attach_budget_ledger(BudgetLedger(RunBudget(max_tool_calls=3, max_retries=2)))
@@ -596,6 +609,7 @@ async def test_durable_provider_failure_is_unknown_and_not_retried(clean_databas
 async def test_production_tool_execution_persists_commit_and_operation_correlation(clean_database):
     run = DurableRunControlService(clean_database)
     lease = await run.claim(uuid.uuid4().hex, "wp5-owner")
+    await MemoryLifecycleRepository(clean_database).bind_run(lease, None, [], [])
     context = RunContext.create(entry_agent_id="core_router", run_id=lease.run_id)
     context.attach_durable_lease(lease)
     context.attach_budget_ledger(BudgetLedger(RunBudget()))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from weakref import WeakValueDictionary
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from collections.abc import Mapping
@@ -223,6 +224,7 @@ class InMemoryClientEventFeed:
 class PostgresClientEventFeed:
     def __init__(self, database: Database, metrics: object | None = None) -> None:
         self._database = database
+        self._signals: WeakValueDictionary[str, asyncio.Event] = WeakValueDictionary()
         self._metrics = metrics
         self._structured_schemas: dict[str, Mapping[str, object]] = {}
         self._pending_structured_output: dict[str, dict[int, ClientDeliveryEvent]] = {}
@@ -255,8 +257,18 @@ class PostgresClientEventFeed:
             raise
         return handled
 
+    def change_signal(self, run_id: str) -> asyncio.Event:
+        """只唤醒本进程订阅者。读取前订阅，事件内容和游标仍以 PG 为准。"""
+        signal = self._signals.get(run_id)
+        if signal is None:
+            signal = self._signals[run_id] = asyncio.Event()
+        return signal
+
     def projection_committed(self, event: RuntimeEvent) -> None:
         _projection_committed(self, event)
+        signal = self._signals.pop(event.run_id, None)
+        if signal is not None:
+            signal.set()
 
     async def append_external_in_transaction(self, session, run_id: str, event_type: str, payload: dict) -> None:
         """写入调用方已校验的事件。调用方持有该 Run 的事务锁。"""

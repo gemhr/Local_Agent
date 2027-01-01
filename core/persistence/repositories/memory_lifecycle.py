@@ -35,13 +35,10 @@ class MemoryLifecycleRepository:
         async with self.database.transaction() as session:
             await self._control(session, lease)
             await session.get(RuntimeRunExecutionRow, lease.run_id, with_for_update=True)
-            await self._locks(session, [s["scope_id"] for s in scopes] + [d["scope_id"] for d in manifest])
+            locked = await self._locks(session, [s["scope_id"] for s in scopes] + [d["scope_id"] for d in manifest], read_only=True)
             if access is not None:
-                await self._actor(session,access)
-                for item in scopes:
-                    row = await self._scope(session, access, item["scope_id"])
-                    if row.authz_epoch != item["epoch"]:
-                        raise MemoryContextError("MEMORY_CONTEXT_REVOKED")
+                await self._actor(session, access)
+                self._check_epochs(access, scopes, locked)
                 await self._dependencies(session, manifest)
             elif manifest or scopes:
                 raise MemoryContextError("MEMORY_PRINCIPAL_REQUIRED")
@@ -72,16 +69,13 @@ class MemoryLifecycleRepository:
         binding = await session.get(RuntimeMemoryBindingRow, lease.run_id)
         if binding is None:
             raise MemoryContextError("MEMORY_CONTEXT_UNVERIFIABLE")
-        await self._locks(session, [s["scope_id"] for s in binding.scopes] + [d["scope_id"] for d in binding.manifest])
+        locked = await self._locks(session, [s["scope_id"] for s in binding.scopes] + [d["scope_id"] for d in binding.manifest], read_only=True)
         binding = await session.get(RuntimeMemoryBindingRow, lease.run_id, with_for_update=True)
         if binding.mode == "SCOPED":
             access = MemoryAccessContext.from_dict(binding.access)
             try:
-                await self._actor(session,access)
-                for item in binding.scopes:
-                    row = await self._scope(session, access, item["scope_id"])
-                    if row.authz_epoch != item["epoch"]:
-                        raise MemoryContextError("MEMORY_CONTEXT_REVOKED")
+                await self._actor(session, access)
+                self._check_epochs(access, binding.scopes, locked)
                 await self._dependencies(session, binding.manifest)
             except MemoryContextError:
                 expired = False
@@ -129,7 +123,16 @@ class MemoryLifecycleRepository:
 
     async def _scope(self, session, access, scope_id, action="READ"):
         await self._actor(session, access)
-        row = await session.get(MemoryScopeRow, scope_id)
+        return self._authorize(await session.get(MemoryScopeRow, scope_id), access, action)
+
+    def _check_epochs(self, access, scopes, locked):
+        for item in scopes:
+            row = self._authorize(locked.get(item["scope_id"]), access)
+            if row.authz_epoch != item["epoch"]:
+                raise MemoryContextError("MEMORY_CONTEXT_REVOKED")
+
+    @staticmethod
+    def _authorize(row, access, action="READ"):
         if row is None or row.tenant_id != access.tenant_id or row.agent_id != access.agent_id or row.status != "ACTIVE":
             raise MemoryContextError("MEMORY_SCOPE_DENIED")
         if row.scope_kind == "PROJECT":
@@ -140,25 +143,32 @@ class MemoryLifecycleRepository:
             raise MemoryContextError("MEMORY_SCOPE_DENIED")
         return row
 
-    async def _locks(self, session, scope_ids):
+    async def _locks(self, session, scope_ids, *, read_only=False):
         ids = sorted(set(scope_ids))
-        if ids:
-            await session.execute(select(MemoryScopeRow).where(MemoryScopeRow.scope_id.in_(ids)).order_by(MemoryScopeRow.scope_id).with_for_update())
+        if not ids:
+            return {}
+        # 只读准入之间兼容，撤销和记忆变更仍取排他锁。不得跨事务缓存授权。
+        rows = await session.scalars(select(MemoryScopeRow).where(MemoryScopeRow.scope_id.in_(ids))
+            .order_by(MemoryScopeRow.scope_id).with_for_update(read=read_only).execution_options(populate_existing=True))
+        return {row.scope_id: row for row in rows}
 
     async def private_scopes(self, access):
         async with self.database.transaction() as session:
             await self._actor(session, access)
             if access.principal_kind != "HUMAN":
                 raise MemoryContextError("MEMORY_PRIVATE_SCOPE_DENIED")
-            result = []
-            for kind in ("SESSION", "USER"):
-                sid = access.scope_id(kind)
-                await session.execute(insert(MemoryScopeRow).values(scope_id=sid, tenant_id=access.tenant_id,
-                    scope_kind=kind, owner_user_id=UUID(access.user_id), agent_id=access.agent_id,
-                    session_id=access.session_id if kind == "SESSION" else None).on_conflict_do_nothing())
-                row = await self._scope(session, access, sid)
-                result.append({"scope_id": sid, "epoch": row.authz_epoch, "kind": kind})
-            return result
+            requested = [(kind, access.scope_id(kind)) for kind in ("SESSION", "USER")]
+            await session.execute(insert(MemoryScopeRow).values([
+                dict(scope_id=sid, tenant_id=access.tenant_id, scope_kind=kind,
+                     owner_user_id=UUID(access.user_id), agent_id=access.agent_id,
+                     session_id=access.session_id if kind == "SESSION" else None)
+                for kind, sid in requested
+            ]).on_conflict_do_nothing())
+            rows = await session.scalars(select(MemoryScopeRow).where(
+                MemoryScopeRow.scope_id.in_([sid for _, sid in requested])))
+            found = {r.scope_id: r for r in rows}
+            return [{"scope_id": sid, "epoch": self._authorize(found.get(sid), access).authz_epoch,
+                     "kind": kind} for kind, sid in requested]
 
     async def configure_project(self, *, tenant_id, project_id, agent_id, grants, ttl_seconds):
         """仅由受信 Composition 调用；不存在从 HTTP body 到这里的路由。"""
@@ -210,14 +220,20 @@ class MemoryLifecycleRepository:
 
     async def history(self, access, scope_id, *, limit=20):
         async with self.database.transaction() as session:
-            await self._scope(session, access, scope_id)
+            scope = await self._scope(session, access, scope_id)
             rows = (await session.execute(select(MessageExchangeRow).where(MessageExchangeRow.access_scope_id == scope_id,
                 self.visible(MessageExchangeRow), MessageExchangeRow.state == "COMMITTED").order_by(MessageExchangeRow.created_at.desc()).limit(min(limit, 32)))).scalars().all()
             result = []
-            scope = await session.get(MemoryScopeRow, scope_id)
+            if not rows:
+                return result
+            grouped = {row.exchange_id: [] for row in rows}
+            messages = await session.scalars(select(MessageRow).where(
+                MessageRow.exchange_id.in_(list(grouped)), MessageRow.access_scope_id == scope_id,
+                self.visible(MessageRow)).order_by(MessageRow.exchange_id, MessageRow.sequence))
+            for message in messages:
+                grouped[message.exchange_id].append(message)
             for row in reversed(rows):
-                messages = (await session.execute(select(MessageRow).where(MessageRow.exchange_id == row.exchange_id,
-                    MessageRow.access_scope_id == scope_id, self.visible(MessageRow)).order_by(MessageRow.sequence))).scalars().all()
+                messages = grouped[row.exchange_id]
                 if len(messages) == 2:
                     result.append({"messages": [{"role": m.role, "content": m.content} for m in messages],
                         "dependencies": bounded_dependencies([*row.source_dependencies, self.reference(row, scope, "EXCHANGE")])})
@@ -225,7 +241,7 @@ class MemoryLifecycleRepository:
 
     async def _dependencies(self, session, dependencies):
         deps = bounded_dependencies(dependencies)
-        if not await session.scalar(select(func.memory_dependencies_valid(cast(deps, JSONB)))):
+        if deps and not await session.scalar(select(func.memory_dependencies_valid(cast(deps, JSONB)))):
             raise MemoryContextError("MEMORY_CONTEXT_REVOKED")
         return deps
 
@@ -244,14 +260,12 @@ class MemoryLifecycleRepository:
             binding = await session.get(RuntimeMemoryBindingRow, run_id)
             deps = bounded_dependencies([*binding.manifest, *({"kind":"SCOPE","scope_id":s["scope_id"],"epoch":s["epoch"]}
                 for s in binding.scopes)]) if binding and binding.mode == "SCOPED" else []
-            await self._locks(session, [sid, *(d["scope_id"] for d in deps), *(s["scope_id"] for s in (binding.scopes if binding else []))])
-            await self._scope(session, access, sid, "WRITE")
+            locked = await self._locks(session, [sid, *(d["scope_id"] for d in deps), *(s["scope_id"] for s in (binding.scopes if binding else []))])
+            await self._actor(session, access)
+            self._authorize(locked.get(sid), access, "WRITE")
             if binding is not None:
                 try:
-                    for item in binding.scopes:
-                        current = await self._scope(session, access, item["scope_id"])
-                        if current.authz_epoch != item["epoch"]:
-                            raise MemoryContextError("MEMORY_CONTEXT_REVOKED")
+                    self._check_epochs(access, binding.scopes, locked)
                 except MemoryContextError:
                     binding.status, binding.invalid_code = "INVALID", "MEMORY_CONTEXT_REVOKED"
             existing = await session.get(MessageExchangeRow, eid, with_for_update=True)

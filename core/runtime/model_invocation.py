@@ -1023,8 +1023,8 @@ class ModelInvocationRouter:
         retry_indexes: dict[ModelProfileId, int] = {}
         accepted_output = bool(output_started)
         for index, candidate in enumerate(candidates):
-            guard = getattr(run_context, "memory_guard", None)
-            if guard is not None:
+            # 普通首候选到这里仅做本地校验。恢复读、重试与切换后必须重新确认。
+            if guard is not None and (index or getattr(run_context, "loop_frame_id", None) is not None):
                 guard.check(async_submit)
             retry_index = retry_indexes.get(candidate.profile_id, 0)
             if candidate.profile_id in seen and retry_index == 0:
@@ -1930,34 +1930,10 @@ class ModelInvocationRouter:
             raise RuntimeError(
                 "durable model invocation requires owner-loop async_submit"
             )
-        load = getattr(repository, "load", None)
-        step_attempt = 1
-        model_attempt = len(attempts) + 1
-        if callable(load):
-            image = async_submit(load(run_context.run_id))
-            step_row = next(
-                (
-                    row
-                    for row in getattr(image, "steps", ())
-                    if getattr(row, "step_id", None) == step_id
-                ),
-                None,
-            )
-            if step_row is not None:
-                step_attempt = int(getattr(step_row, "current_attempt", 0) or 0)
-                if step_attempt <= 0:
-                    step_attempt = 1
-            existing = [
-                int(getattr(row, "model_attempt_number", 0) or 0)
-                for row in getattr(image, "models", ())
-                if getattr(row, "step_id", None) == step_id
-                and int(getattr(row, "attempt_number", 0) or 0) == step_attempt
-            ]
-            if existing:
-                model_attempt = max(existing) + 1
-        start = getattr(repository, "start_model_attempt", None)
-        if not callable(start):
-            raise RuntimeError("execution repository lacks start_model_attempt")
+        step_attempt, last_model = async_submit(
+            repository.model_attempt_position(run_context.run_id, step_id)
+        )
+        model_attempt = last_model + 1 if last_model else len(attempts) + 1
         loop_frame_id = getattr(run_context, "loop_frame_id", None)
         loop_kwargs = {}
         operation_id = None
@@ -1990,7 +1966,7 @@ class ModelInvocationRouter:
                     resume_generation=run_context.loop_resume_generation, invocation_group=f"memory:{formation_operation}",
                     operation_id=operation_id, reserved_usage=self._durable_usage(reserved_usage))
         async_submit(
-            start(
+            repository.start_model_attempt(
                 lease,
                 step_id=step_id,
                 attempt=step_attempt,

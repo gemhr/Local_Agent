@@ -19,6 +19,7 @@ class LoopRepository(_DurableRepository):
         row = self.rows[-1]
         for name in ("loop_frame_id", "loop_iteration_no", "invocation_group", "resume_generation", "provider_kind", "profile_identity"):
             setattr(row, name, kwargs[name])
+        row.context_snapshot_id = kwargs.get("context_snapshot_id")
         row.reserved_usage = kwargs["reserved_usage"]
         row.operation_id = kwargs["operation_id"]
 
@@ -50,6 +51,8 @@ def test_loop_attempt_binding_budget_metadata_and_completed_winner_recovery():
     repository = LoopRepository()
     context, _ = create_run_context(entry_agent_id="test")
     context.execution_policy = "durable-agent-loop.v1"
+    context.loop_policy = SimpleNamespace(budget_strategy=None)
+    context.loop_context_snapshot_id = None
     context.loop_frame_id = "frame-model"
     context.loop_iteration_no = 1
     context.loop_resume_generation = 0
@@ -67,6 +70,7 @@ def test_loop_attempt_binding_budget_metadata_and_completed_winner_recovery():
 
     recovered, _ = create_run_context(entry_agent_id="test", run_id=context.run_id)
     recovered.execution_policy = "durable-agent-loop.v1"
+    recovered.loop_context_snapshot_id = None
     recovered.loop_frame_id = "frame-model"
     recovered.loop_iteration_no = 1
     recovered.loop_resume_generation = 1

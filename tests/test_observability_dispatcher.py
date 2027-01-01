@@ -128,3 +128,25 @@ async def test_queue_full_drops_without_blocking_and_close_is_bounded():
     assert value.health.snapshot().dropped_records == 1
     assert not await value.flush(0.01)
     assert not await value.close(0.01)
+
+
+@pytest.mark.asyncio
+async def test_batch_checkpoints_preserve_order_and_sink_isolation(clean_database):
+    from core.runtime.event_consumer import PostgresEventConsumptionCheckpointStore
+
+    store = PostgresEventConsumptionCheckpointStore(clean_database)
+    value, logger, _, _, _ = dispatcher(logger_store=store, metrics_store=store)
+    first, gap, stale = record(), record(3, "e3"), record(2, "e2")
+    try:
+        for item in (first, first, gap, stale):
+            assert value.try_submit(item)
+        assert await value.flush()
+        assert len(logger.records) == 2
+        assert value.health.snapshot().duplicate_records == 2
+        for sink in (LOGGER_CONSUMER_ID, METRICS_CONSUMER_ID):
+            assert await store.last_sequence(sink, first.run_id) == 3
+            assert await store.get(sink, stale.event_id) is None
+            point = await store.get(sink, gap.event_id)
+            assert await store.save_progress([point]) == 0
+    finally:
+        await value.close()

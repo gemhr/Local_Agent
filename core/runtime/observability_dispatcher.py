@@ -11,7 +11,6 @@ from core.runtime.cancellation import CancellationToken, RunCancelledError
 
 from core.runtime.event_consumer import (
     EventConsumptionCheckpointStore,
-    EventConsumptionStatus,
     IdempotentEventConsumer,
 )
 from core.runtime.event_journal import JournalRecord
@@ -166,23 +165,19 @@ class RuntimeObservabilityDispatcher:
         except Exception:
             return
 
-    async def _consume_one(self, record: JournalRecord) -> None:
-        try:
-            status = await self._logger_consumer.consume(record)
-            if status is EventConsumptionStatus.DUPLICATE:
-                self._duplicate("structured_logger")
-        except Exception:
-            self.health.record_failure(
-                "logger_failures", "OBSERVABILITY_LOGGER_FAILED"
-            )
-        try:
-            status = await self._metrics_consumer.consume(record)
-            if status is EventConsumptionStatus.DUPLICATE:
-                self._duplicate("metrics_projector")
-        except Exception:
-            self.health.record_failure(
-                "metrics_failures", "OBSERVABILITY_METRICS_FAILED"
-            )
+    async def _consume(self, batch) -> None:
+        for consumer, component, counter, code in (
+            (self._logger_consumer, "structured_logger", "logger_failures", "OBSERVABILITY_LOGGER_FAILED"),
+            (self._metrics_consumer, "metrics_projector", "metrics_failures", "OBSERVABILITY_METRICS_FAILED"),
+        ):
+            try:
+                duplicates, failures = await consumer.consume_projections(batch)
+            except Exception:
+                duplicates, failures = 0, len(batch)
+            for _ in range(duplicates):
+                self._duplicate(component)
+            for _ in range(failures):
+                self.health.record_failure(counter, code)
         try:
             record_gauge_snapshot(self._metrics_recorder, self.gauge_provider)
         except Exception:
@@ -193,22 +188,20 @@ class RuntimeObservabilityDispatcher:
     async def _run(self) -> None:
         while True:
             item = await self._queue.get()
-            try:
-                if item is _STOP:
-                    return
-                if not isinstance(item, JournalRecord):
-                    self.health.record_failure(
-                        "worker_failures", "OBSERVABILITY_WORKER_FAILED"
-                    )
-                    continue
-                try:
-                    await self._consume_one(item)
-                except Exception:
-                    self.health.record_failure(
-                        "worker_failures", "OBSERVABILITY_WORKER_FAILED"
-                    )
-            finally:
+            if item is _STOP:
                 self._queue.task_done()
+                return
+            # close 在 flush 完成后才放入停止标记。只合并现有记录，不等凑批。
+            batch = [item]
+            while len(batch) < 32 and not self._queue.empty():
+                batch.append(self._queue.get_nowait())
+            try:
+                await self._consume(batch)
+            except Exception:
+                self.health.record_failure("worker_failures", "OBSERVABILITY_WORKER_FAILED")
+            finally:
+                for _ in batch:
+                    self._queue.task_done()
 
     async def flush(
         self,

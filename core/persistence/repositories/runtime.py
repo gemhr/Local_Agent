@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.persistence.models import (
@@ -43,14 +44,13 @@ __all__ = [
     "lock_run_scope",
     "select_checkpoint",
     "select_journal_by_event_id",
-    "select_journal_by_sequence",
+    "journal_append_state",
     "select_journal_page",
     "select_last_checkpoint_sequence",
     "select_last_journal_sequence",
     "select_latest_snapshot",
     "select_snapshot_by_id",
     "select_snapshots_for_run",
-    "select_terminal_sequence",
     "select_terminal_sequences",
 ]
 
@@ -182,16 +182,28 @@ async def select_journal_by_event_id(
     return result.scalar_one_or_none()
 
 
-async def select_journal_by_sequence(
-    session: AsyncSession, run_id: str, sequence: int
-) -> RuntimeEventJournalRow | None:
-    result = await session.execute(
-        select(RuntimeEventJournalRow).where(
-            RuntimeEventJournalRow.run_id == run_id,
-            RuntimeEventJournalRow.sequence == sequence,
+async def journal_append_state(session: AsyncSession, event_id: str, run_id: str,
+                               sequence: int, terminal_type: str):
+    """调用者先持有 Run 锁。用同一条语句取得水位、终态及至多两条冲突记录。"""
+    row = RuntimeEventJournalRow
+    state = select(
+        select(func.max(row.sequence)).where(row.run_id == run_id).scalar_subquery().label("last"),
+        select(func.min(row.sequence)).where(row.run_id == run_id,
+            row.event_type == terminal_type).scalar_subquery().label("terminal"),
+    ).subquery()
+    matches = await session.execute(
+        select(state.c.last, state.c.terminal, row).select_from(state).outerjoin(
+            row, (row.event_id == event_id) | ((row.run_id == run_id) & (row.sequence == sequence))
         )
     )
-    return result.scalar_one_or_none()
+    by_id = by_sequence = None
+    for last, terminal, candidate in matches:
+        if candidate is not None:
+            if candidate.event_id == event_id:
+                by_id = candidate
+            if candidate.run_id == run_id and candidate.sequence == sequence:
+                by_sequence = candidate
+    return by_id, by_sequence, last, terminal
 
 
 async def select_last_journal_sequence(
@@ -201,22 +213,6 @@ async def select_last_journal_sequence(
         select(func.max(RuntimeEventJournalRow.sequence)).where(
             RuntimeEventJournalRow.run_id == run_id
         )
-    )
-    value = result.scalar_one_or_none()
-    return None if value is None else int(value)
-
-
-async def select_terminal_sequence(
-    session: AsyncSession, run_id: str, terminal_event_type: str
-) -> int | None:
-    result = await session.execute(
-        select(RuntimeEventJournalRow.sequence)
-        .where(
-            RuntimeEventJournalRow.run_id == run_id,
-            RuntimeEventJournalRow.event_type == terminal_event_type,
-        )
-        .order_by(RuntimeEventJournalRow.sequence.asc())
-        .limit(1)
     )
     value = result.scalar_one_or_none()
     return None if value is None else int(value)
@@ -372,3 +368,26 @@ async def insert_checkpoint(
         )
     )
     await session.flush()
+
+
+async def checkpoint_progress(session, consumer_id, records):
+    row = EventConsumptionCheckpointRow
+    seen = await session.scalars(select(row).where(
+        row.consumer_id == consumer_id,
+        row.event_id.in_([record.event_id for record in records]),
+    ))
+    last = await session.execute(select(row.run_id, func.max(row.sequence)).where(
+        row.consumer_id == consumer_id,
+        row.run_id.in_({record.run_id for record in records}),
+    ).group_by(row.run_id))
+    return {point.event_id: point for point in seen}, dict(last.all())
+
+
+async def insert_checkpoints(session, checkpoints):
+    row = EventConsumptionCheckpointRow
+    inserted = await session.scalars(insert(row).values([
+        dict(consumer_id=p.consumer_id, event_id=p.event_id, run_id=p.run_id,
+             sequence=p.sequence, processed_at=p.processed_at)
+        for p in checkpoints
+    ]).on_conflict_do_nothing().returning(row.event_id))
+    return set(inserted)

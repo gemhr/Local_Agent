@@ -390,19 +390,14 @@ class PostgresRunEventJournal:
         仅供需要把 Journal 与同一 domain mutation 原子收口的 Owner 使用；
         本方法不创建、提交或回滚事务。
         """
-        record = JournalRecord.from_event(event)
+        return await self._append_record(session, JournalRecord.from_event(event))
+
+    async def _append_record(self, session, record: JournalRecord) -> JournalAppendStatus:
         await runtime_repository.lock_run_scope(session, record.run_id)
-        existing_id_row = await runtime_repository.select_journal_by_event_id(
-            session, record.event_id
-        )
-        existing_sequence_row = await runtime_repository.select_journal_by_sequence(
-            session, record.run_id, record.sequence
-        )
-        last_sequence = await runtime_repository.select_last_journal_sequence(
-            session, record.run_id
-        )
-        terminal_sequence = await runtime_repository.select_terminal_sequence(
-            session, record.run_id, _TERMINAL_EVENT_TYPE.value
+        existing_id_row, existing_sequence_row, last_sequence, terminal_sequence = (
+            await runtime_repository.journal_append_state(
+                session, record.event_id, record.run_id, record.sequence, _TERMINAL_EVENT_TYPE.value
+            )
         )
         decision = _append_decision(
             record,
@@ -449,51 +444,7 @@ class PostgresRunEventJournal:
             async with self._database.transaction(
                 statement_timeout_ms=self._statement_timeout_ms
             ) as session:
-                await runtime_repository.lock_run_scope(session, record.run_id)
-                existing_id_row = (
-                    await runtime_repository.select_journal_by_event_id(
-                        session, record.event_id
-                    )
-                )
-                existing_sequence_row = (
-                    await runtime_repository.select_journal_by_sequence(
-                        session, record.run_id, record.sequence
-                    )
-                )
-                last_sequence = (
-                    await runtime_repository.select_last_journal_sequence(
-                        session, record.run_id
-                    )
-                )
-                terminal_sequence = (
-                    await runtime_repository.select_terminal_sequence(
-                        session,
-                        record.run_id,
-                        _TERMINAL_EVENT_TYPE.value,
-                    )
-                )
-                decision = _append_decision(
-                    record,
-                    existing_id=(
-                        journal_record_from_row(existing_id_row)
-                        if existing_id_row is not None
-                        else None
-                    ),
-                    existing_sequence=(
-                        journal_record_from_row(existing_sequence_row)
-                        if existing_sequence_row is not None
-                        else None
-                    ),
-                    last_sequence=last_sequence,
-                    terminal_sequence=terminal_sequence,
-                )
-                if decision is not None:
-                    status = decision
-                else:
-                    await runtime_repository.insert_journal_row(
-                        session, journal_row_values(record)
-                    )
-                    status = JournalAppendStatus.APPENDED
+                status = await self._append_record(session, record)
                 projected = False
                 if client_event_feed is not None:
                     projected = await client_event_feed.append_event_in_transaction(

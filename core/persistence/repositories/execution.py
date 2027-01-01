@@ -434,6 +434,28 @@ class DurableExecutionRepository:
         if code:
             raise MemoryContextError(code)
 
+    async def model_attempt_position(self, run_id: str, step_id: str) -> tuple[int, int]:
+        """当前步骤与最近一次模型尝试。正式写入仍由 start_model_attempt 核验执行权。"""
+        step, model = RuntimeStepExecutionRow, RuntimeModelInvocationRow
+        latest = select(func.max(model.model_attempt_number)).where(
+            model.run_id == step.run_id, model.step_id == step.step_id,
+            model.attempt_number == step.current_attempt,
+        ).scalar_subquery()
+        async with self.database.session() as session:
+            attempt, last = (await session.execute(
+                select(step.current_attempt, latest).where(step.run_id == run_id, step.step_id == step_id)
+            )).one()
+            if attempt < 1:
+                raise RuntimeError("未启动的 Step 不能申请模型调用")
+            return attempt, last or 0
+
+    async def running_step_id(self, run_id: str) -> str:
+        step = RuntimeStepExecutionRow
+        async with self.database.session() as session:
+            return (await session.scalars(select(step.step_id).where(
+                step.run_id == run_id, step.status == StepExecutionStatus.RUNNING.value
+            ).order_by(step.step_id).limit(1))).one()
+
     async def start_model_attempt(self, lease: RunLease, *, step_id: str, attempt: int, model_attempt: int, request_digest: str, provider_kind: str, profile_identity: str, journal_append: JournalAppend | None = None, loop_frame_id: str | None = None, loop_iteration_no: int | None = None, resume_generation: int | None = None, invocation_group: str | None = None, operation_id: str | None = None, reserved_usage: Any = None, purpose: str = "DECISION", context_snapshot_id: str | None = None, request_assessment: dict | None = None, compaction_operation_id: str | None = None, memory_operation_id: str | None = None, evaluation_messages=None, evaluation_memory=None) -> None:
         """Fenced NOT_STARTED -> STARTED transition before provider I/O."""
         async with self.database.transaction() as session:
@@ -529,7 +551,8 @@ class DurableExecutionRepository:
                 if operation is None or operation.state != "PREPARED" or binding is None or binding.mode != "SCOPED":
                     raise MemoryContextError("MEMORY_SOURCE_INVALID")
                 memory = MemoryLifecycleRepository(self.database)
-                await memory._locks(session, [operation.scope_id, *(d["scope_id"] for d in operation.dependencies)])
+                # 这里只验证形成来源，不更新 Scope，避免把准入共享锁升级为排他锁。
+                await memory._locks(session, [operation.scope_id, *(d["scope_id"] for d in operation.dependencies)], read_only=True)
                 await memory._scope(session, MemoryAccessContext.from_dict(binding.access), operation.scope_id, "WRITE")
                 await memory._dependencies(session, operation.dependencies)
                 from core.persistence.models import MessageExchangeRow

@@ -58,6 +58,10 @@ class _DurableRepository:
         self.rows: list[_ModelRow] = []
         self.calls: list[tuple[str, int]] = []
 
+    async def model_attempt_position(self, run_id, step_id):
+        return 1, max((r.model_attempt_number for r in self.rows if r.step_id == step_id
+                       and r.attempt_number == 1), default=0)
+
     async def load(self, run_id: str):
         return SimpleNamespace(
             steps=(SimpleNamespace(step_id="answer", current_attempt=1),),

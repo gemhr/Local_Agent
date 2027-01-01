@@ -4,6 +4,7 @@ import threading
 import time
 from dataclasses import replace
 
+from tests.test_model_invocation_durable import _compiled_agent_registry
 import pytest
 
 from core.chat_service import ChatService
@@ -50,7 +51,7 @@ async def test_external_aclose_cancels_and_drains_capacity_one_channel():
         coordinated_step_executor=step_executor,
     )
     factory = CoordinatedRuntimeFactory(
-        router, services, event_channel_capacity=1
+        router, services, agent_registry=_compiled_agent_registry(), event_channel_capacity=1
     )
     service = ChatService(
         router,
@@ -59,7 +60,7 @@ async def test_external_aclose_cancels_and_drains_capacity_one_channel():
         disconnect_grace_seconds=1,
     )
     stream = service.stream_coordinated_agent_events(
-        "agent-a", "question", persist=False
+        "core_router", "question", persist=False
     )
 
     first = await anext(stream)

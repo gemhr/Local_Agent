@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import uuid
 from datetime import UTC, datetime
 
+from tests.test_model_invocation_durable import _compiled_agent_registry
 import pytest
 from sqlalchemy import func, select
 
@@ -196,8 +197,8 @@ async def test_production_factory_path_renews_and_atomically_finalizes(clean_dat
         run_control_owner_id="instance-a",
     )
     scope = await CoordinatedRuntimeFactory(
-        router, services, event_channel_capacity=64
-    ).create_static_run_scope("core_router", "question")
+        router, services, agent_registry=_compiled_agent_registry(), event_channel_capacity=64
+    ).create_static_run_scope("core_router", "question", persist=False)
 
     executing = asyncio.create_task(scope.execute())
     await asyncio.sleep(1.1)
@@ -234,8 +235,8 @@ async def test_production_scope_observes_cross_instance_cancel(clean_database):
         run_control_owner_id="instance-a",
     )
     scope = await CoordinatedRuntimeFactory(
-        SlowRouter(), services, event_channel_capacity=64
-    ).create_static_run_scope("core_router", "question")
+        SlowRouter(), services, agent_registry=_compiled_agent_registry(), event_channel_capacity=64
+    ).create_static_run_scope("core_router", "question", persist=False)
 
     executing = asyncio.create_task(scope.execute())
     await asyncio.sleep(0.1)

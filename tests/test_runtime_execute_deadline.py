@@ -7,6 +7,7 @@ import threading
 import time
 import uuid
 
+from tests.test_model_invocation_durable import _compiled_agent_registry
 import pytest
 
 import server
@@ -62,7 +63,7 @@ def _service(router=None, *, registry=None):
     active_router = router or FakeRouter()
     active_registry = registry or RunRegistry()
     services = make_services(run_registry=active_registry, snapshot_enabled=False)
-    factory = _RecordingFactory(active_router, services)
+    factory = _RecordingFactory(active_router, services, agent_registry=_compiled_agent_registry())
     service = ChatService(
         active_router,
         coordinated_runtime_factory=factory,
@@ -106,10 +107,30 @@ async def test_timeout_seconds_reaches_run_context_deadline():
     assert registry.observability_snapshot()["active_runs"] == 0
 
 
+async def _endpoint(db, tmp_path, monkeypatch, router=None):
+    from types import SimpleNamespace
+    from core.auth import AuthorizationService
+    from core.runtime.model_invocation import ModelAdapterResponse
+    from tests import test_runtime_adapter
+    from tests.test_stage6_wp2_ownership import _principal
+
+    monkeypatch.setattr(test_runtime_adapter, "_RecordingFactory", _RecordingFactory)
+    app, chat, factory, _, access = await test_runtime_adapter._native_application(
+        db, tmp_path, [ModelAdapterResponse("assembled-output", finish_reason="stop", tool_call_count=0)]
+    )
+    if router is not None:
+        monkeypatch.setattr(factory._router, "complete_single_agent", router.complete_single_agent)
+    for key, value in (("chat_service", chat), ("agent_application_service", app),
+                       ("runtime_services", factory.services), ("authorization_service", AuthorizationService(db))):
+        monkeypatch.setattr(server.app.state, key, value, raising=False)
+    user = _principal(uuid.UUID(access.user_id), "USER")
+    request = SimpleNamespace(app=server.app, state=SimpleNamespace(principal=user))
+    return request, factory.services.run_registry, factory
+
+
 @pytest.mark.asyncio
-async def test_timeout_propagates_through_http_endpoint(monkeypatch):
-    service, registry, _services, factory = _service()
-    monkeypatch.setattr(server.app.state, "chat_service", service, raising=False)
+async def test_timeout_propagates_through_http_endpoint(monkeypatch, clean_database, tmp_path):
+    request, registry, factory = await _endpoint(clean_database, tmp_path, monkeypatch)
     run_id = uuid.uuid4().hex
 
     response = await server.runtime_execute_endpoint(
@@ -118,7 +139,7 @@ async def test_timeout_propagates_through_http_endpoint(monkeypatch):
             query="test",
             run_id=run_id,
             timeout_seconds=2.0,
-        )
+        ), request
     )
 
     assert response.status_code == 200
@@ -166,12 +187,11 @@ def test_structured_path_adds_no_second_deadline_primitive():
 
 
 @pytest.mark.asyncio
-async def test_existing_cancel_route_finds_structured_endpoint_run(monkeypatch):
+async def test_existing_cancel_route_finds_structured_endpoint_run(monkeypatch, clean_database, tmp_path):
     started = threading.Event()
     release = threading.Event()
     router = _BlockingRouter(started, release)
-    service, registry, _services, _factory = _service(router)
-    monkeypatch.setattr(server.app.state, "chat_service", service, raising=False)
+    request, registry, _ = await _endpoint(clean_database, tmp_path, monkeypatch, router)
     run_id = uuid.uuid4().hex
 
     task = asyncio.create_task(
@@ -181,7 +201,7 @@ async def test_existing_cancel_route_finds_structured_endpoint_run(monkeypatch):
                 query="test",
                 run_id=run_id,
                 timeout_seconds=30.0,
-            )
+            ), request
         )
     )
     try:
@@ -191,7 +211,7 @@ async def test_existing_cancel_route_finds_structured_endpoint_run(monkeypatch):
         assert handle is not None
         assert handle.run_id == run_id
 
-        cancel_response = await server.cancel_run_endpoint(run_id)
+        cancel_response = await server.cancel_run_endpoint(run_id, request)
         assert cancel_response == {"status": "cancelled", "run_id": run_id}
         assert handle.cancellation_source.token.reason is (
             CancellationReason.REQUEST_CANCELLED

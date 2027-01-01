@@ -3491,6 +3491,7 @@ async def v1_run_events_endpoint(
                         return
                     recheck_at = time.monotonic() + 2
                     yield ": heartbeat\n\n"
+                signal = feed.change_signal(run_id) if isinstance(feed, PostgresClientEventFeed) else None
                 poll_started = time.perf_counter()
                 events = await feed.read_after(run_id, cursor)
                 _observe_only(
@@ -3506,7 +3507,14 @@ async def v1_run_events_endpoint(
                         if event.event_type in {"run.completed", "run.failed", "run.cancelled", "run.observation_lost"}:
                             return
                     continue
-                await asyncio.sleep(CLIENT_FEED_POLL_INTERVAL_SECONDS)
+                if signal is None:
+                    await asyncio.sleep(CLIENT_FEED_POLL_INTERVAL_SECONDS)
+                else:
+                    # 跨进程写入、外部 Harness 和遗漏通知均由原轮询周期兜底。
+                    try:
+                        await asyncio.wait_for(signal.wait(), CLIENT_FEED_POLL_INTERVAL_SECONDS)
+                    except TimeoutError:
+                        pass
         finally:
             _observe_only(service, "observe_sse_close")
 

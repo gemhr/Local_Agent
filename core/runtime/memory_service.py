@@ -66,8 +66,8 @@ class MemoryService:
                 context.loop_model_purpose, context.loop_request_assessments = "FORMATION", None
                 emitter = getattr(extraction_model, "_event_emitter", None)
                 if emitter is not None and not hasattr(emitter, "step_id"):
-                    image = await context.execution_repository.load(context.run_id)
-                    extraction_model._event_emitter = emitter.for_step(next(step.step_id for step in image.steps if step.status == "RUNNING"))
+                    step_id = await context.execution_repository.running_step_id(context.run_id)
+                    extraction_model._event_emitter = emitter.for_step(step_id)
             try:
                 from core.runtime.semantic_memory_formation import SemanticMemoryFormation
                 raw, interrupted = await SemanticMemoryFormation._await_blocking_safe_boundary(
